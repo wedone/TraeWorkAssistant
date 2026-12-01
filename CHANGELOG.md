@@ -6,6 +6,24 @@
 
 ---
 
+## [1.6.8] · 2026-12-01 · 合并上游 docker_main be7d2868（PR #232，Intl 真实模型直连透传）
+
+> 上游自 11-21 起首次有新提交：`eb85bc2d`（PR #232 from Raycc-lang/fix/intl-direct）+
+> 合并提交 `be7d2868`。桌面产品线的旁支（macos_main / trae_work_main）照旧跳过。
+
+- **Intl 真实模型直连透传（PR #232，上游 issue #232）**：`resolve()` 只判「③ 系列通配命中 + **目标**在目录中」，缺「请求名本身是否已在目录中」的判定——`gpt-6.2-sol` 被 `gpt-*` 通配改写成 `deepseek-v4-pro`（buddy-ai 池无此模型 → 上游 400/11102），`gemini-3.8-flash` 被静默换成 `glm-5.3`（响应 model 与请求不一致，计量与对比全部失真）；且改写后 `cn_hit=true` 使 `buddy_intl_only` 恒为 false，请求带着 CN 模型名进了 buddy-ai 池。
+- **修复方式**：新增 `wb_model_route::resolve_with_intl(cfg, catalog, intl, requested)`，在 **①别名 ②用户自定义规则之后、③内置系列通配之前** 插入 **⓪ 直连命中**（请求名在 CN 或 Intl 目录 → 原样透传，`stage="direct"`）。`resolve()` 降为 `intl=None` 薄包装，CN-only 部署零行为变化；别名与自定义规则优先级仍高于本层，可显式覆盖。
+- **⓪ 的位置是刻意选择**：若置于 ①② 之前，`glm-5.3-thinking` / `claude-sonnet-4.5` 这类靠后缀/系列改写才能工作的请求会被原样透传成不存在的模型，等于废掉另外两级。
+- **调用侧**：`dispatch::resolve_target` 与 `routes::resolve_wb_target` 把 Intl 目录加载提到 resolve 之前，并按 `buddy_ai_enabled` 传 `Some(&intl_catalog)`（国际档关闭时传 None，保持既有透传语义）。
+- 上游新增 4 个单测（Intl 模型透传 / `intl=None` 保持原四段语义 / 别名与规则仍可覆盖直连 / 目录外名字仍走系列通配与后缀），合并后本仓库全量 1026 项通过。
+
+### 合并说明
+- 三方合并干净，`wb_model_route.rs` / `dispatch.rs` / `routes.rs` 无冲突（本地对 `routes.rs` 有过 17 行改动，auto-merge 正确保留）。
+- 版本号升 1.6.8（上游 docker_main 仍是 1.6.6，本分支已在 1.6.7 之上）。
+
+### 验证
+- `cargo test -p aiwork-core --lib`（1026 通过，含上游新增 4 项）/ `cargo check -p aiwork-core` 零警告。
+
 ## [未发布] · 2026-11-26 · Qoder 体验版签到资格判定修复（issue #223 补漏）
 
 ### 修复
