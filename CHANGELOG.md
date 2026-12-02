@@ -6,6 +6,35 @@
 
 ---
 
+## [1.7.0] · 2026-12-01 · 语义移植 main 937ab9b => 98d6c44f（CodeArts 第六资源池 + 3.9.6/3.9.7）
+
+> 跳过桌面/OS 专属项：豆包全链路、桌面 schtasks 双轨定时任务与 startup_auto_checkin（docker 统一走应用内 scheduler，新增 CodeArts 五任务）、portable 打包修复（Windows CI）、Tauri 壳命令注册与自动开浏览器（CodeArts OAuth 改「打开授权页 URL + 手动粘贴授权码」两步流，CSRF/ticket 校验保留）。
+
+### 新功能
+- **CodeArts（华为云码道）第六资源池全链路**：AK/SK 手工录入或浏览器 OAuth（PKCE + DPoP，临时凭证到期前静默续期）入池；每日签到（HMAC 签名，最高 1000 积分/日）；积分快照、官方用量同步、模型目录拉取入统一目录；网关第六池（开关/并发上限/会话粘性/竞速对冲/用量分桶齐备）；前端账号/资源调度/概述/签到/看板五页接入（侧边栏 opt-in 默认隐藏）。
+- **伪流式持久化 + 首字降级（#213 P3）**：伪流式开关/重试预算/keep-alive 间隔改持久化保存（未运行也可改，启动即装载）；新增首字降级阈值（默认 10s，0=关）——首字真超时（窗口耗尽零字节）改投聚合内核合成 SSE 而非冷却换号，首行前 IO 错误保持换号语义。
+- **多账号池不再自我耗尽（#219）**：并发会话满改 3s 秒级让位并主动补回收名额；单账号限流只落软提示不冻结模型，全账号轮换失败才升级模型级冷却；耗尽错误附实际尝试账号清单。
+
+### 修复与加强
+- **Intl 真实模型直连透传（#233）**：buddy-ai 国际档开启时 `gpt-*`/`gemini-*` 等目录内真实模型不再被内置系列通配改写；别名/自定义规则优先级保留。
+- **Trae UID 融合账号 OAuth 修复（#231）**：回调 userId 与新签 JWT 口径不一致时服务端权威校验，融合组放行；库内旧 uid 原位合并不再重复建号；换绑账号时同步迁移组员与标签绑定。
+- **池调度健壮性**：`note_error` 短让位路径、并发占用基线拨新、`limit=0` 边界、Server 熔断不计入软冷却统计。
+- **CodeArts 加固**：HTTP/2 收窄、对冲租约超时防泄漏、空响应照常记账、积分拨新 + token 保鲜 + 刷新钩子、模型目录双槽分流、OAuth 多槽凭证 + 日志脱敏 + 落盘 data/ 目录 + 热重载、设置保存校验、异常 panic 兜底；并发侧签到跨进程互斥、vault 跨进程写锁、排队码不误熔断账号、断网不污染账号与模型池、上游限流归因分轨全冷回 429。
+- **网关与调度**：reserve 失效修复 + 预估记账主动刷新 + 粘性到期让位；503 归因键候选对齐直连口径，上游风控禁用 503 显式携带 `upstream_restricted` 注记。
+- **WB 域**：流内 error 保留真实错误、刷新传输层瞬时错误放行换号、BadJwt 归永久类、growth 死号跳过、代理日志脱敏。
+- **Qoder 与网关接入**：CN 兜底模型表更新至 2026-11-27 实抓；pool_set 透传 CodeArts 十项调度参数、API Keys 绑定 CodeArts 池生效、cmd_bridge 白名单补 23 个 codearts 命令。
+- **CLI 退出码与命令臂**：`run_cli_task` 透传任务退出码；补 7 个存量任务命令臂（Trae/WB 续期·同步·签到·成长·快照系列）。
+- **前端**：定时任务卡补 CodeArts 任务与固定周期渲染修正、设置卡经 overrides 与持久化档联动、分组筛选预览改 `sharedList()`、签到日历稀疏空洞防御、类型对齐后端序列化、用户手册补任务行。
+
+### 知悉项不修（上游同源）
+- 上游同源缺口已在本版修复、需回提 main：CodeArts 签到日历 index 改 1 基、Sidebar effect 补 `codearts_visible` 依赖、CodeArts 分组筛选预览改 `sharedList()`、scheduler `board_platform` 补 `codearts-credits-snapshot` 映射。
+- 知悉不修：诊断落盘（codearts_identity_debug.json）默认关；OAuth 端口占用提示随回环服务器裁剪不适用（docker 无回环服务器）。
+
+### 验证
+- `cargo test --workspace`（1130+13 通过 / 0 失败 / 15 忽略）/ `cargo check` 零警告 / `tsc --noEmit` 零错误 / `vitest` 92 用例全过。
+
+---
+
 ## [1.6.8] · 2026-12-01 · 合并上游 docker_main be7d2868（PR #232，Intl 真实模型直连透传）
 
 > 上游自 11-21 起首次有新提交：`eb85bc2d`（PR #232 from Raycc-lang/fix/intl-direct）+
@@ -19,7 +48,7 @@
 
 ### 合并说明
 - 三方合并干净，`wb_model_route.rs` / `dispatch.rs` / `routes.rs` 无冲突（本地对 `routes.rs` 有过 17 行改动，auto-merge 正确保留）。
-- 版本号升 1.6.8（上游 docker_main 仍是 1.6.6，本分支已在 1.6.7 之上）。
+- 版本号升 1.6.8（当时上游 docker_main 仍是 1.6.6，本分支在 1.6.7 之上；次日上游发布 1.7.0，已并入下方）。
 
 ### 验证
 - `cargo test -p aiwork-core --lib`（1026 通过，含上游新增 4 项）/ `cargo check -p aiwork-core` 零警告。
