@@ -1027,6 +1027,11 @@ pub fn dispatch(admin: &AdminState, name: &str, args: Value) -> Result<Value, St
             codearts::codearts_settings_set(state, settings).and_then(to_json)
         }
         "codearts_accounts_list" => to_json(codearts::codearts_accounts_list(state)),
+        // 手动触发全池凭证续期（语义移植 main 3.9.8 / issue #236）：与调度
+        // codearts-refresh 同款逻辑（7h 惰性窗口内才真换新），跨进程锁互斥
+        "codearts_credentials_refresh" => {
+            codearts::codearts_credentials_refresh(state).and_then(to_json)
+        }
         "codearts_account_import_ak_sk" => {
             let name_ = opt_arg(&args, "name")?;
             let ak = arg(&args, "ak")?;

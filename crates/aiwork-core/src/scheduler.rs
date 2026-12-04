@@ -226,9 +226,16 @@ fn sched_plan(st: &AppState, cfg: &Value, t: &SchedTask) -> SchedPlan {
     if t.key == "qoder-sessions-compact" {
         return SchedPlan::EveryHours(COMPACT_INTERVAL_HOURS);
     }
-    // CodeArts OAuth 凭证兜底刷新（移植 main）：固定每 6 小时（对齐 qoder-refresh 先例）
+    // CodeArts OAuth 凭证兜底刷新（移植 main）：间隔可配（语义移植 main 3.9.8 /
+    // issue #236）——codearts_settings.token_renew_interval_hours（1..=6，默认 1h）。
+    // STS 有效期约 2h，旧固定 6h 长于凭据寿命：新导入临期账号在无请求触发惰性刷新
+    // 时可能赶不上一次 tick 就过期。clamp 下限 1 防 0/负值（等价停摆），上限
+    // REFRESH_INTERVAL_HOURS=6 保证 lazy 窗口 7h > 间隔，任一 tick 必命中
     if t.key == "codearts-refresh" {
-        return SchedPlan::EveryHours(REFRESH_INTERVAL_HOURS);
+        let hours = crate::commands::codearts::load_settings(st)
+            .token_renew_interval_hours
+            .clamp(1, REFRESH_INTERVAL_HOURS);
+        return SchedPlan::EveryHours(hours);
     }
     // CodeArts 官方用量同步（移植 main）：模式存 codearts_settings（off/hourly/
     // every_hours/daily）——off 已被 extra_enabled 门拦截；every_hours 无独立间隔
@@ -1982,13 +1989,45 @@ mod sched_plan_tests {
     fn codearts_refresh_plan() {
         let st = temp_state("ca_refresh");
         let t = || task("codearts-refresh");
-        assert!(matches!(sched_plan(&st, &json!({}), t()), SchedPlan::EveryHours(6)));
+        // 默认间隔 1h（语义移植 main 3.9.8 / issue #236：STS 有效期约 2h，
+        // 1h 保证过期前必被 tick 覆盖；旧默认 6h 长于凭据寿命）
+        assert!(matches!(sched_plan(&st, &json!({}), t()), SchedPlan::EveryHours(1)));
         assert!(extra_enabled(&st, "codearts-refresh"));
         crate::store::db(&st.data_dir)
             .kv_set("codearts_settings", &json!({ "token_renew_enabled": false }))
             .unwrap();
         assert!(!extra_enabled(&st, "codearts-refresh"));
         assert!(matches!(sched_plan(&st, &json!({}), t()), SchedPlan::Skip));
+    }
+
+    /// CodeArts 续期调度间隔可配（语义移植 main 3.9.8 / issue #236）：
+    /// codearts_settings.token_renew_interval_hours 默认 1h；越界 clamp 回 1..=6，
+    /// 且只影响 codearts-refresh，不波及同 kind 的 qoder-refresh（仍固定 6h）
+    #[test]
+    fn codearts_refresh_interval_configurable() {
+        let st = temp_state("ca_refresh_iv");
+        let t = || task("codearts-refresh");
+        let qoder = || task("qoder-refresh");
+        let set = |v: Value| {
+            crate::store::db(&st.data_dir)
+                .kv_set("codearts_settings", &v)
+                .unwrap();
+        };
+        // 默认 1 小时
+        assert!(matches!(sched_plan(&st, &json!({}), t()), SchedPlan::EveryHours(1)));
+        // 合法值生效（6 = 旧行为上限）
+        set(json!({ "token_renew_interval_hours": 6 }));
+        assert!(matches!(sched_plan(&st, &json!({}), t()), SchedPlan::EveryHours(6)));
+        // 越界 clamp（0 → 1；99 → 6）
+        set(json!({ "token_renew_interval_hours": 0 }));
+        assert!(matches!(sched_plan(&st, &json!({}), t()), SchedPlan::EveryHours(1)));
+        set(json!({ "token_renew_interval_hours": 99 }));
+        assert!(matches!(sched_plan(&st, &json!({}), t()), SchedPlan::EveryHours(6)));
+        // 隔离性：qoder-refresh 不受 codearts_settings 影响，恒走固定 6h
+        crate::store::db(&st.data_dir)
+            .kv_set("app_settings", &json!({ "qoder_token_renew_enabled": true }))
+            .unwrap();
+        assert!(matches!(sched_plan(&st, &json!({}), qoder()), SchedPlan::EveryHours(6)));
     }
 
     /// 自定义时刻覆盖默认；缺省回落内置默认时刻

@@ -42,7 +42,12 @@ pub struct CodeartsAccountView {
     pub tags: Vec<String>,
 }
 
-fn view_of(a: &CodeartsAccount, has_credential: bool, tags: Vec<String>) -> CodeartsAccountView {
+fn view_of(
+    a: &CodeartsAccount,
+    has_credential: bool,
+    cred_expires_at: i64,
+    tags: Vec<String>,
+) -> CodeartsAccountView {
     CodeartsAccountView {
         id: a.id.clone(),
         name: a.name.clone(),
@@ -58,7 +63,7 @@ fn view_of(a: &CodeartsAccount, has_credential: bool, tags: Vec<String>) -> Code
         needs_relogin: a.needs_relogin,
         relogin_reason: a.relogin_reason.clone(),
         credential_source: a.credential_source.clone(),
-        cred_expires_at: a.cred_expires_at,
+        cred_expires_at,
         tags,
     }
 }
@@ -73,13 +78,26 @@ pub fn codearts_accounts_list(state: &AppState) -> Vec<CodeartsAccountView> {
         .map(|a| {
             // 零明文红线：DB 占位行 ak/sk 恒空，明文只在 vault；
             // 以非敏感 credential_source 徽标判断凭证存在（save_token 落 "vault"）。
-            let has_credential = tokens
-                .get("tokens")
-                .and_then(|t| t.get(&a.id))
+            let row = tokens.get("tokens").and_then(|t| t.get(&a.id));
+            let has_credential = row
                 .and_then(|r| r.get("credential_source"))
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|s| !s.is_empty());
-            view_of(a, has_credential, tag_map.get(&a.id).cloned().unwrap_or_default())
+            // 到期时间展示（语义移植 main 3.9.8 / issue #236）：续期链路 save_token
+            // 会把新 expires_at 写进 token store 占位行（非敏感），而池表
+            // cred_expires_at 只在登录/导入时写一次——续期后池值永远滞后。优先取
+            // token store 值（续期后即时更新），无占位行/未写该键时回退池值（老数据兼容）
+            let cred_expires_at = row
+                .and_then(|r| r.get("expires_at"))
+                .and_then(serde_json::Value::as_i64)
+                .filter(|v| *v > 0)
+                .unwrap_or(a.cred_expires_at);
+            view_of(
+                a,
+                has_credential,
+                cred_expires_at,
+                tag_map.get(&a.id).cloned().unwrap_or_default(),
+            )
         })
         .collect()
 }
@@ -552,6 +570,15 @@ pub fn codearts_accounts_import(
         crate::api_server::runtime::reload_pools_after_change(state);
     }
     Ok(report)
+}
+
+/// 手动触发一轮全池凭证续期（语义移植 main 3.9.8 / issue #236）：立即执行
+/// codearts-refresh 同款逻辑（7h 惰性窗口内才真正换新），跨进程锁与调度 tick
+/// 互斥防 refresh_token 争抢；锁被占（调度器同刻在跑）幂等返回 skipped 不报错。
+/// 本 crate 为同步语义（调用方 axum spawn_blocking / 前端按钮 disabled 等结果），
+/// 续期逐账号走网络（通常数秒）。
+pub fn codearts_credentials_refresh(state: &AppState) -> Result<serde_json::Value, String> {
+    crate::tasks::codearts_refresh::run_task(state)
 }
 
 /// 移除账号（同步清 token store / vault / 标签绑定）。

@@ -33,6 +33,8 @@ export default function CodeArtsSettings() {
       (codeartsSettings.auto_checkin ?? true) !== (savedSnap.auto_checkin ?? true) ||
       (codeartsSettings.checkin_hhmm ?? '') !== (savedSnap.checkin_hhmm ?? '') ||
       (codeartsSettings.token_renew_enabled ?? true) !== (savedSnap.token_renew_enabled ?? true) ||
+      (codeartsSettings.token_renew_interval_hours ?? 1) !==
+        (savedSnap.token_renew_interval_hours ?? 1) ||
       (codeartsSettings.usage_sync_mode ?? 'daily') !== (savedSnap.usage_sync_mode ?? 'daily') ||
       (codeartsSettings.usage_sync_hhmm ?? '') !== (savedSnap.usage_sync_hhmm ?? '') ||
       (codeartsSettings.diag_enabled ?? false) !== (savedSnap.diag_enabled ?? false)
@@ -101,6 +103,8 @@ export default function CodeArtsSettings() {
   const hhmm = codeartsSettings?.checkin_hhmm ?? '10:15';
   const usageMode = codeartsSettings?.usage_sync_mode ?? 'daily';
   const usageHhmm = codeartsSettings?.usage_sync_hhmm ?? '23:50';
+  // 续期调度间隔（issue #236 移植）：STS 有效期约 2h，默认 1h；非法/越界回 1
+  const renewHours = codeartsSettings?.token_renew_interval_hours ?? 1;
   // 定时任务卡 codearts-usage-sync 开关与左列「官方数据同步」模式联动（审查 M3）：
   // 后端该任务 enabled 是合成值（usage_sync_mode != "off"，scheduler.rs extra_enabled），
   // 卡内只看 disabled_tasks 会口径不一——经 overrides 绑定到 usage_sync_mode；
@@ -230,13 +234,29 @@ export default function CodeArtsSettings() {
             </label>
           </h3>
           <p className="mb-3 text-xs text-slate-400">
-            每 6 小时自动兜底刷新临期 OAuth 凭证（惰性判定：凭证到期前 7 小时窗口内才真正刷新，
+            按所选间隔自动兜底刷新临期 OAuth 凭证（惰性判定：凭证到期前 7 小时窗口内才真正刷新，
             轮换次数不因调度加密而增加）。无凭证的账号自动跳过；刷新失败 30 分钟后自动重试。
           </p>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <label className="label !mb-0">调度节奏</label>
+            <select
+              className="input h-9 !w-32 text-sm"
+              disabled={settingsErr}
+              value={renewHours}
+              onChange={(e) =>
+                setCodeartsSettings((s) =>
+                  s ? { ...s, token_renew_interval_hours: Number(e.target.value) } : s,
+                )
+              }
+            >
+              <option value={1}>每 1 小时</option>
+              <option value={2}>每 2 小时</option>
+              <option value={3}>每 3 小时</option>
+              <option value={6}>每 6 小时</option>
+            </select>
             <span className="text-xs text-slate-400">
-              每 6 小时检查一次（是否真正刷新由凭证剩余时长自动判定）
+              每 {renewHours} 小时检查一次（是否真正刷新由凭证剩余时长自动判定；STS 临时凭据有效期约 2 小时，
+              建议不超过 2 小时）
             </span>
           </div>
 

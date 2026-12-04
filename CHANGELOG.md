@@ -6,6 +6,28 @@
 
 ---
 
+## [1.7.1] · 2026-12-04 · 语义移植 main 3.9.8 之 #236（CodeArts 凭证续期修复）
+
+> `upstream/docker_main` 无新提交；`upstream/main` 有 5 个待移植提交（3.9.8 / 3.9.9）。
+> 本版只取其中**真缺陷修复** #236——它修的正是本分支 1.7.0 刚上线的 CodeArts 功能。
+> #237（credit_reserve 五池归因）、#239（模型锁逃生口）、#240（11128 探针二分）属新功能，
+> 待单独排期，不在本版。
+
+- **CodeArts 续期间隔长于凭据寿命（issue #236，真缺陷）**：STS 临时凭据有效期仅约 **2 小时**，而 `codearts-refresh` 固定每 **6 小时**——新导入的临期账号若没有请求触发惰性刷新，可能在下一次调度 tick 之前就过期，表现为「刚导入就显示失效」。
+  - 新增 `codearts_settings.token_renew_interval_hours`（1..=6，默认 **1h**）；调度器按该值排程，越界 clamp 回 1..=6，只影响 `codearts-refresh`，不波及同 kind 的 `qoder-refresh`（仍固定 6h）。
+  - 惰性窗口 7h > 间隔上限 6h 的前提保持不变，轮换次数不因调度加密而增加（未到期仍空转）。
+- **续期后到期时间不刷新**：池表 `cred_expires_at` 只在登录/导入时写一次，续期链路从不更新它，账号列表永远显示登录那一刻的旧到期时间。现在 `save_token` 把非敏感 `expires_at` 一并写进 token store 占位行，账号列表优先读该值（续期后即时对齐），无占位行时回退池值（老数据兼容）。
+- **手动「刷新凭据」入口**：新增命令 `codearts_credentials_refresh` 与账号页按钮——调度间隔空窗期内可人工补续一轮；与调度 tick 共用跨进程锁，同刻并发时幂等返回 `skipped` 不报错。
+- **前端**：CodeArts 设置页「调度节奏」由固定文案改为 1/2/3/6 小时下拉（并提示 STS 寿命约 2h，建议 ≤2h），脏标记同步纳入该字段。
+
+### 验证
+- `cargo test -p aiwork-core --lib`（1143 通过，含新增 `codearts_refresh_interval_configurable`）/ `cargo test -p aiwork-server`（13 通过）/ `cargo check --workspace` 零警告 / `tsc --noEmit` 零错误 / `vitest` 92 用例全过。
+
+### 未纳入本版（上游 main 待移植）
+- `9a55be61` + `fb2e0042`（#239 模型锁请求级逃生口）：是一整套新功能（dispatch 190 行 + `resolve_wb_target` 签名 + 四端点透传 + 前端锁开关），需单独排期。
+- `517138a4` 其余部分（#237 credit_reserve 五池归因 + 粘性落池日志）与 `b11f0fe7`（#240 11128 探针二分 / 空规则防护）同属新增可观测能力。
+- `8cdad76a`（运行日志页「打开日志目录」）依赖桌面端打开文件管理器，Web 版不适用。
+
 ## [1.7.0] · 2026-12-01 · 语义移植 main 937ab9b => 98d6c44f（CodeArts 第六资源池 + 3.9.6/3.9.7）
 
 > 跳过桌面/OS 专属项：豆包全链路、桌面 schtasks 双轨定时任务与 startup_auto_checkin（docker 统一走应用内 scheduler，新增 CodeArts 五任务）、portable 打包修复（Windows CI）、Tauri 壳命令注册与自动开浏览器（CodeArts OAuth 改「打开授权页 URL + 手动粘贴授权码」两步流，CSRF/ticket 校验保留）。
