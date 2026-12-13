@@ -15,10 +15,11 @@ import { useAppStore } from '../../store';
  * 模型目录开关归「资源调度」页。
  */
 
-/** 任务行表单（开关 + 每日时刻） */
+/** 任务行表单（开关 + 每日时刻；random 仅签到卡使用——随机签到模式） */
 interface TaskForm {
   enabled: boolean;
   hhmm: string;
+  random?: boolean;
 }
 
 /** 任务配置行：开关 + 每日时刻（随「保存配置」统一生效） */
@@ -27,11 +28,20 @@ function TaskRow({
   desc,
   form,
   onChange,
+  showRandom = false,
+  timeAriaLabel,
+  disabledHint = '签到已停用，启用后可编辑',
 }: {
   title: string;
   desc: string;
   form: TaskForm;
   onChange: (f: TaskForm) => void;
+  /** 显示「随机签到」勾选框（仅每日打卡卡）：开启后每天为每账号规划随机时刻 */
+  showRandom?: boolean;
+  /** 时刻输入 aria-label（读屏语义；不传回落 `${title}时刻`） */
+  timeAriaLabel?: string;
+  /** 开关关闭时的禁用提示语（打卡卡默认「签到已停用…」；续期行语义不同需覆写） */
+  disabledHint?: string;
 }) {
   return (
     <div className="rounded-lg border border-slate-100 p-3 dark:border-zinc-800">
@@ -51,12 +61,34 @@ function TaskRow({
             type="time"
             value={form.hhmm}
             onChange={(e) => onChange({ ...form, hhmm: e.target.value || '00:00' })}
-            disabled={!form.enabled}
+            disabled={!form.enabled || form.random === true}
+            title={
+              form.random === true
+                ? '已启用随机签到，签到时刻由系统随机规划'
+                : !form.enabled
+                  ? disabledHint
+                  : undefined
+            }
+            aria-label={timeAriaLabel ?? `${title}时刻`}
             className="input h-8 !w-28 text-sm"
           />
+          {showRandom && (
+            <label className="flex cursor-pointer items-center gap-1.5 text-xs">
+              <input
+                type="checkbox"
+                checked={form.random === true}
+                onChange={(e) => onChange({ ...form, random: e.target.checked })}
+              />
+              随机签到
+            </label>
+          )}
         </div>
       </div>
-      <p className="mt-1.5 text-[11px] leading-4 text-slate-400">{desc}</p>
+      <p className="mt-1.5 text-[11px] leading-4 text-slate-400">
+        {form.random === true
+          ? '随机签到开启：每天为每个账号规划随机签到时刻（白天为主，账号 ≥5 固定 1 个晚间），固定时刻不生效。'
+          : desc}
+      </p>
     </div>
   );
 }
@@ -85,6 +117,7 @@ export default function BuddyAiSettings() {
     setCheckinForm({
       enabled: settings.buddy_ai_checkin_enabled === true,
       hhmm: settings.buddy_ai_checkin_hhmm || '09:20',
+      random: settings.buddy_ai_checkin_random === true,
     });
     setCreditsForm({
       mode: settings.buddy_ai_credits_sync_mode || (settings.buddy_ai_credits_sync_enabled === false ? 'off' : 'daily'),
@@ -108,6 +141,7 @@ export default function BuddyAiSettings() {
         buddy_ai_renew_hhmm: renewForm.hhmm || '10:35',
         buddy_ai_checkin_enabled: checkinForm.enabled,
         buddy_ai_checkin_hhmm: checkinForm.hhmm || '09:20',
+        buddy_ai_checkin_random: checkinForm.random === true,
         buddy_ai_credits_sync_mode: nextForm.mode,
         buddy_ai_credits_sync_hhmm: nextForm.hhmm || '23:45',
         buddy_ai_credits_sync_hours: hours,
@@ -148,12 +182,15 @@ export default function BuddyAiSettings() {
               desc="每日定时巡检，token 到期前 48h 内自动走 workbuddy.ai 刷新端点轮换（lazy 48h，未临期空转不计失败）；网关 401 亦会触发即时续期。"
               form={renewForm}
               onChange={setRenewForm}
+              disabledHint="续期任务已停用，启用后可编辑"
             />
             <TaskRow
               title="每日自动打卡"
               desc="网页会话 + 沙箱跑一轮对话，服务端自动入账 30/50 积分（按套餐定档）；幂等跳过当日已完成账号；间隔等细项在「活跃打卡」页配置。"
               form={checkinForm}
               onChange={setCheckinForm}
+              showRandom
+              timeAriaLabel="Buddy AI 签到时刻"
             />
             {/* 积分数据同步（五模式对齐国内：每小时/每N小时/每N天/每日定时/关闭，随「保存配置」生效） */}
             <div className="rounded-lg border border-slate-100 p-3 dark:border-zinc-800">

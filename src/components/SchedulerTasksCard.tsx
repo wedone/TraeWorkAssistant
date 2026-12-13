@@ -31,7 +31,7 @@ const TASK_DESC: Record<string, string> = {
   'qoder-catalog-sync': '同步 Qoder 上游模型目录（不消耗积分），供网关模型映射使用',
   'qoder-sessions-compact': '每 6 小时合并历史会话流水为聚合行（固定周期，保留近 3 天请求级明细）',
   'codearts-checkin': '全账号每日自动签到领取积分（最高 1000 积分/日），已领账号自动跳过',
-  'codearts-refresh': '每 6 小时为 OAuth 临时凭据静默续期（固定周期，不受时刻配置影响）',
+  'codearts-refresh': '按环境配置的续期间隔（1/2/3/6 小时，默认 1h）为 OAuth 临时凭据静默续期（固定周期，不受时刻配置影响）',
   'codearts-credits-snapshot': 'CodeArts 积分余额每日快照，补齐积分看板消耗趋势',
   'codearts-usage-sync': '官方用量明细同步落库，补齐积分看板官方源数据（模式随环境配置页「官方数据同步」联动）',
   'codearts-catalog-sync': '签名拉取 CodeArts 上游模型目录（不消耗积分），供网关模型映射使用',
@@ -67,6 +67,7 @@ export default function SchedulerTasksCard({
   title = '定时任务',
   desc = '由服务端内置调度器每日自动执行，失败 30 分钟后自动重试。',
   overrides,
+  timeLockedTitles,
   className,
 }: {
   taskKeys: string[];
@@ -74,6 +75,9 @@ export default function SchedulerTasksCard({
   desc?: string;
   /** 需要（部分开关）绑定到其他配置源时提供，如 wb-checkin → auto_checkin */
   overrides?: Record<string, TaskToggleOverride>;
+  /** 锁定特定任务的每日时刻输入（key → 提示文案），如随机签到开启时固定时刻不生效
+   *（第三轮审查 L：与 CodeArts/BuddyAi 页 TaskRow 的 disabled 口径对齐） */
+  timeLockedTitles?: Record<string, string>;
   className?: string;
 }) {
   const pushToast = useAppStore((s) => s.pushToast);
@@ -380,10 +384,11 @@ export default function SchedulerTasksCard({
                         <input
                           type="time"
                           value={t.time}
-                          disabled={timeSaving === key}
+                          disabled={timeSaving === key || !!timeLockedTitles?.[key]}
                           onChange={(e) => void saveTime(key, e.target.value)}
+                          aria-label={`${t.name ?? key} 触发时刻`}
                           className="w-[92px] rounded-md border border-slate-200 bg-white px-1.5 py-0.5 text-xs tabular-nums text-slate-600 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300"
-                          title="每日触发时刻（修改即时保存；留空恢复默认）"
+                          title={timeLockedTitles?.[key] ?? '每日触发时刻（修改即时保存；留空恢复默认）'}
                         />
                       )
                     )}
@@ -418,9 +423,9 @@ export default function SchedulerTasksCard({
                     {times[key] && t?.time !== undefined && (
                       <button
                         onClick={() => void saveTime(key, '')}
-                        disabled={timeSaving === key}
+                        disabled={timeSaving === key || !!timeLockedTitles?.[key]}
                         className="text-xs text-slate-400 underline-offset-2 hover:text-brand-500 hover:underline"
-                        title="恢复该任务的默认时刻"
+                        title={timeLockedTitles?.[key] ?? '恢复该任务的默认时刻'}
                       >
                         默认
                       </button>

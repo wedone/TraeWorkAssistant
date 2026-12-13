@@ -83,21 +83,16 @@ pub fn codearts_accounts_list(state: &AppState) -> Vec<CodeartsAccountView> {
                 .and_then(|r| r.get("credential_source"))
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|s| !s.is_empty());
-            // 到期时间展示（语义移植 main 3.9.8 / issue #236）：续期链路 save_token
-            // 会把新 expires_at 写进 token store 占位行（非敏感），而池表
-            // cred_expires_at 只在登录/导入时写一次——续期后池值永远滞后。优先取
-            // token store 值（续期后即时更新），无占位行/未写该键时回退池值（老数据兼容）
+            // 到期时间展示（issue #236）：续期链路 save_token 会把新 expires_at
+            // 写进 token store 占位行（非敏感），而池表 cred_expires_at 只在
+            // 登录/导入时写一次——续期后池值永远滞后。优先取 token store 值
+            // （续期后即时更新），无占位行/未写该键时回退池值（老数据兼容）。
             let cred_expires_at = row
                 .and_then(|r| r.get("expires_at"))
                 .and_then(serde_json::Value::as_i64)
                 .filter(|v| *v > 0)
                 .unwrap_or(a.cred_expires_at);
-            view_of(
-                a,
-                has_credential,
-                cred_expires_at,
-                tag_map.get(&a.id).cloned().unwrap_or_default(),
-            )
+            view_of(a, has_credential, cred_expires_at, tag_map.get(&a.id).cloned().unwrap_or_default())
         })
         .collect()
 }
@@ -227,11 +222,16 @@ struct ExportEntry {
 ///
 /// 这是本模块唯一回明文的命令：不含明文则备份无法迁移（OAuth 账号每次登录换新
 /// AK/SK，无法靠「重新授权」恢复同一条池记录）。前端必须先经二次确认才调用。
-pub fn codearts_accounts_export(state: &AppState) -> Result<serde_json::Value, String> {
+pub fn codearts_accounts_export(
+    state: &AppState,
+    ids: Option<Vec<String>>,
+) -> Result<serde_json::Value, String> {
     let accounts = load_pool(state);
     let defs = crate::commands::shared_groups::defs_load(state);
+    let selected: Option<std::collections::HashSet<String>> = ids.map(|list| list.into_iter().collect());
     let entries: Vec<ExportEntry> = accounts
         .iter()
+        .filter(|a| selected.as_ref().map_or(true, |set| set.contains(&a.id)))
         .map(|a| {
             // 生效凭证：vault 优先，legacy DB 明文兜底；不可用则留空（导入侧标记需重登）
             let c = codearts_common::effective_creds(&state.data_dir, &a.id).unwrap_or_default();
@@ -572,13 +572,16 @@ pub fn codearts_accounts_import(
     Ok(report)
 }
 
-/// 手动触发一轮全池凭证续期（语义移植 main 3.9.8 / issue #236）：立即执行
-/// codearts-refresh 同款逻辑（7h 惰性窗口内才真正换新），跨进程锁与调度 tick
-/// 互斥防 refresh_token 争抢；锁被占（调度器同刻在跑）幂等返回 skipped 不报错。
-/// 本 crate 为同步语义（调用方 axum spawn_blocking / 前端按钮 disabled 等结果），
-/// 续期逐账号走网络（通常数秒）。
-pub fn codearts_credentials_refresh(state: &AppState) -> Result<serde_json::Value, String> {
-    crate::tasks::codearts_refresh::run_task(state)
+/// 手动触发一轮全池凭证续期（issue #236）：立即执行 codearts-refresh 同款
+/// 逻辑（7h 惰性窗口内才真正换新），跨进程锁与调度 tick 互斥防 refresh_token
+/// 争抢；锁被占（调度器同刻在跑）幂等返回 skipped 不报错。同步语义（前端按钮
+/// disabled 等结果），但阻塞段跑 spawn_blocking 线程池——续期逐账号走网络
+///（通常数秒），同步命令跑主线程会冻结整个窗口（对齐 codearts_credits_fetch）。
+pub async fn codearts_credentials_refresh(state: &AppState) -> Result<serde_json::Value, String> {
+    let st = state.clone();
+    tokio::task::spawn_blocking(move || crate::tasks::codearts_refresh::run_task(&st))
+        .await
+        .map_err(|e| format!("凭证续期任务失败: {e}"))?
 }
 
 /// 移除账号（同步清 token store / vault / 标签绑定）。

@@ -161,13 +161,19 @@ pub fn accounts_list(state: &AppState) -> Vec<AccountView> {
 /// 导出账号（Web 简版 JSON）：仅迁移必需字段（凭证 + 身份 + 分组），键名与
 /// accounts_import 兼容口径一致（userId/cloudIdeJwt/refreshToken/dcId/groupId）；
 /// 运行时状态（冷却/签到/余额等）不入简版。桌面端大而全导出仍可被导入兼容。
-pub fn accounts_export_raw(state: &AppState) -> Result<serde_json::Value, String> {
+/// `ids=None` 导出全部；`ids=Some(...)` 仅导出指定 user_id（空数组导出空账号列表）。
+pub fn accounts_export_raw(state: &AppState, ids: Option<Vec<String>>) -> Result<serde_json::Value, String> {
     let accounts = crate::vault::load_accounts(state);
     let groups: GroupsFile = crate::store::docs::groups_load(&crate::store::db(&state.data_dir));
     let views = build_account_views(state);
+    let selected: Option<std::collections::HashSet<String>> = ids.map(|list| list.into_iter().collect());
+    let include_account = |uid: &str| -> bool {
+        selected.as_ref().map_or(true, |set| set.contains(uid))
+    };
 
     let merged: Vec<serde_json::Value> = views
         .iter()
+        .filter(|v| include_account(&v.user_id))
         .map(|v| {
             let raw = accounts
                 .accounts
@@ -201,7 +207,7 @@ pub fn accounts_export_raw(state: &AppState) -> Result<serde_json::Value, String
         .iter()
         .filter(|a| {
             let uid = a.user_id.as_deref().unwrap_or("");
-            !view_uids.contains(uid)
+            include_account(uid) && !view_uids.contains(uid)
         })
         .map(|a| {
             serde_json::json!({
@@ -655,15 +661,26 @@ pub fn account_delete(
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let store = crate::store::db(&state.data_dir);
-        let mut map = crate::store::docs::device_map_load(&store);
-        if map.remove(&user_id).is_some() {
-            // 保存失败仅落日志不阻断删除（数据卫生问题，对齐下方标签清理口径；
-            // 孤儿条目影响兜底设备基准，留痕便于人工修复 device_map.json）
-            if let Err(e) = crate::store::docs::device_map_save(&store, &map) {
+        // R1 写回链 fail-closed（审查 M）：读失败折空表会让空基线整表覆写清掉
+        // 全部设备映射——清理是数据卫生操作，读失败跳过本次清理（不中断删除主流程）
+        match crate::store::docs::device_map_load_checked(&store) {
+            Err(e) => {
                 fs_utils::app_log(
                     &state.data_dir,
-                    &format!("账号 {user_id} 设备指纹清理失败: {e}"),
+                    &format!("账号 {user_id} device_map 读基线失败，跳过本次设备指纹清理（防空表整表覆写）：{e}"),
                 );
+            }
+            Ok(mut map) => {
+                if map.remove(&user_id).is_some() {
+                    // 保存失败仅落日志不阻断删除（数据卫生问题，对齐下方标签清理口径；
+                    // 孤儿条目影响兜底设备基准，留痕便于人工修复 device_map.json）
+                    if let Err(e) = crate::store::docs::device_map_save(&store, &map) {
+                        fs_utils::app_log(
+                            &state.data_dir,
+                            &format!("账号 {user_id} 设备指纹清理失败: {e}"),
+                        );
+                    }
+                }
             }
         }
     }
@@ -1354,7 +1371,9 @@ pub fn refresh_remaining_credits_impl(state: &AppState) -> Result<usize, String>
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut cd_latest =
-            crate::store::docs::account_cooldowns_load(&crate::store::db(&state.data_dir));
+            // R1 写回链 fail-closed（审查 M）：回写阶段持锁重读基线走严格版，
+            // 读失败上抛放弃解冻回写（防「空基线整表覆写清空全部冷却」）
+            crate::store::docs::account_cooldowns_load_checked(&crate::store::db(&state.data_dir))?;
         for (uid, snap) in &thawed_uids {
             let unchanged_since_snap = cd_latest.cooldowns.get(uid).map_or(true, |e| {
                 e.error_type == snap.error_type
@@ -1539,7 +1558,9 @@ pub fn cooldown_clear(state: &AppState, user_id: String) -> Result<(), String> {
         let _cd_lock = crate::store::docs::ACCOUNT_COOLDOWNS_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut cd: AccountCooldownsFile = crate::store::docs::account_cooldowns_load(&crate::store::db(&state.data_dir));
+        // R1 写回链 fail-closed（审查 M）：读基线走严格版，读失败上抛放弃写回
+        // （防「空基线整表覆写清空全部冷却」）；本命令为 Result 面，失败即报错可重试
+        let mut cd: AccountCooldownsFile = crate::store::docs::account_cooldowns_load_checked(&crate::store::db(&state.data_dir))?;
         let removed = cd.cooldowns.remove(&user_id).is_some();
         if removed {
             cd.updated_at = Some(fs_utils::now_iso());
@@ -1580,7 +1601,9 @@ pub fn cooldown_clear_all(state: &AppState) -> Result<usize, String> {
         let _cd_lock = crate::store::docs::ACCOUNT_COOLDOWNS_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut cd: AccountCooldownsFile = crate::store::docs::account_cooldowns_load(&crate::store::db(&state.data_dir));
+        // R1 写回链 fail-closed（审查 M）：读基线走严格版，读失败上抛放弃写回
+        // （防「空基线整表覆写清空全部冷却」）；本命令为 Result 面，失败即报错可重试
+        let mut cd: AccountCooldownsFile = crate::store::docs::account_cooldowns_load_checked(&crate::store::db(&state.data_dir))?;
         let n = cd.cooldowns.len();
         if n > 0 {
             cd.cooldowns.clear();
@@ -1942,7 +1965,9 @@ pub fn refresh_jwt_impl(state: &AppState, user_id: &str, force: bool) -> Result<
         let _cd_lock = crate::store::docs::ACCOUNT_COOLDOWNS_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut cd: AccountCooldownsFile = crate::store::docs::account_cooldowns_load(&crate::store::db(&state.data_dir));
+        // R1 写回链 fail-closed（审查 M）：读基线走严格版，读失败上抛放弃写回
+        // （防「空基线整表覆写清空全部冷却」）；本命令为 Result 面，失败即报错可重试
+        let mut cd: AccountCooldownsFile = crate::store::docs::account_cooldowns_load_checked(&crate::store::db(&state.data_dir))?;
         let removed = cd.cooldowns.remove(user_id);
         if removed.is_some() {
             cd.updated_at = Some(fs_utils::now_iso());
@@ -2547,5 +2572,67 @@ mod tests {
                 .any(|d| d.as_str().unwrap_or("").contains("invalid")),
             "失效账号应出现在明细中（提示重新 OAuth 登录）"
         );
+    }
+
+    // ── accounts_export_raw ids 过滤（PR #250）───────────────────────────
+
+    /// 导出命令 ids 过滤三形态回归：None=整池（旧行为不变）、Some(空)=空列表、
+    /// 部分命中=仅导出命中账号（未命中账号不得外流）。凭证全部留空（空 jwt/rt
+    /// 不入 vault），聚焦过滤语义本身。
+    #[test]
+    fn accounts_export_raw_ids_filter_none_empty_partial() {
+        // 触碰 vault 写路径：与其他 vault 测试串行互斥（夹具凭据全空不写 vault、
+        // 目录含 pid 天然隔离，guard 属消除隐式依赖的显式声明）
+        let _vault_guard = crate::vault::vault_test_guard();
+        let dir = std::env::temp_dir()
+            .join(format!("aiwork_export_ids_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(dir.join("data"));
+        let state = crate::state::AppState {
+            data_dir: dir.clone(),
+            jwt_refresh_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            qoder_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            codearts_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            wb_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            buddy_ai_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            group_defs_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            events: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        };
+        let mk = |name: &str, uid: &str| RawAccount {
+            name: name.to_string(),
+            user_id: Some(uid.to_string()),
+            jwt: String::new(),
+            refresh_token: None,
+            added_at: None,
+            updated_at: None,
+            dc_id: None,
+            refresh_token_expires_at: None,
+            refresh_token_fails: 0,
+            refresh_token_invalid: false,
+            auth_saved_at: None,
+        };
+        let mut f = AccountsFile {
+            accounts: vec![mk("a1", "u1"), mk("a2", "u2"), mk("a3", "u3")],
+        };
+        crate::vault::save_accounts(&state, &mut f).unwrap();
+
+        // None：整池导出（前后端可独立升级的兼容基线）
+        let all = accounts_export_raw(&state, None).unwrap();
+        assert_eq!(all["accountCount"].as_i64(), Some(3), "ids=None 行为不变");
+
+        // Some(空数组)：显式导出空列表（非整池）
+        let empty = accounts_export_raw(&state, Some(vec![])).unwrap();
+        assert_eq!(empty["accountCount"].as_i64(), Some(0), "空数组=空列表");
+
+        // 部分命中：仅导出命中账号，未命中账号不误出
+        let part = accounts_export_raw(&state, Some(vec!["u1".to_string(), "u3".to_string()])).unwrap();
+        assert_eq!(part["accountCount"].as_i64(), Some(2));
+        let uids: Vec<&str> = part["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["userId"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(uids, vec!["u1", "u3"], "仅命中账号入导出文件");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

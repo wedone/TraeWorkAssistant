@@ -889,7 +889,7 @@ pub fn buddy_ai_checkin_start(state: &AppState, emit: BuddyAiCheckinEmitter) -> 
     std::thread::spawn(move || {
         let _round = _round; // 显式移动进闭包，Drop 自动复位 BUSY（含 panic 展开）
         let mut events: Vec<Value> = Vec::new();
-        let done = crate::tasks::buddy_ai_checkin::run_checkin_round(&st, &mut |ev| {
+        let done = crate::tasks::buddy_ai_checkin::run_checkin_round(&st, None, &mut |ev| {
             // NDJSON 契约对齐 wb-checkin：payload 为序列化 JSON 字符串
             let _ = emit(
                 "buddy-ai-checkin-progress",
@@ -1094,16 +1094,25 @@ pub(crate) fn spawn_oauth_checkin_catchup_buddy_ai(state: &AppState, target_id: 
                 return; // 抢不到轮次锁（UI/调度轮次在跑）= 幂等跳过
             };
             let mut events: Vec<Value> = Vec::new();
-            let done = crate::tasks::buddy_ai_checkin::run_checkin_round(&st, &mut |ev| {
+            // 有意取舍（第四轮审查 L）：OAuth 登录后自动 catchup 不接随机时刻/
+            // 今日状态过滤——登录动作本身即用户显式意图，未签账号在登录时刻
+            // 集中补签（服务端 already 幂等兜已签部分）；如需随机化对齐需评估
+            // filter_due 接入（buddy-ai 随机规划键与 OAuth 目标账号的口径）
+            let done = crate::tasks::buddy_ai_checkin::run_checkin_round(&st, None, &mut |ev| {
                 events.push(ev.clone());
             });
             crate::fs_utils::app_log(
                 &st.data_dir,
                 &format!(
-                    "buddy-ai: OAuth 重登后打卡补跑——ok={} already={} failed={}",
+                    "buddy-ai: OAuth 重登后打卡补跑——ok={} already={} failed={}{}",
                     done.get("ok").and_then(Value::as_i64).unwrap_or(0),
                     done.get("already").and_then(Value::as_i64).unwrap_or(0),
                     done.get("failed").and_then(Value::as_i64).unwrap_or(0),
+                    // skipped 原因随行（轮次被跨进程锁/空池跳过时 0/0/0 不至于误读为空跑成功）
+                    done.get("skipped")
+                        .and_then(Value::as_str)
+                        .map(|s| format!("（{s}）"))
+                        .unwrap_or_default(),
                 ),
             );
             let failed = done.get("failed").and_then(Value::as_i64).unwrap_or(0);
@@ -1959,6 +1968,7 @@ pub fn buddy_ai_accounts_export(
     state: &AppState,
     include_credentials: Option<bool>,
     password: Option<String>,
+    ids: Option<Vec<String>>,
 ) -> Result<Value, String> {
     let include_cred = include_credentials.unwrap_or(false);
     // 密码归一化：trim 后为空视为未提供（防误触空白密码）
@@ -1970,7 +1980,12 @@ pub fn buddy_ai_accounts_export(
                 .into(),
         );
     }
-    let pool = load_buddy_pool(&state);
+    let mut pool = load_buddy_pool(&state);
+    let selected: Option<std::collections::HashSet<String>> = ids.map(|list| list.into_iter().collect());
+    if let Some(ref wanted) = selected {
+        pool.accounts.retain(|a| wanted.contains(&a.id));
+    }
+    let selected_ids: std::collections::HashSet<String> = pool.accounts.iter().map(|a| a.id.clone()).collect();
     let mut v = serde_json::to_value(&pool).map_err(|e| format!("序列化失败: {e}"))?;
     v["export_kind"] = json!("buddy-ai-pool");
     v["version"] = json!(1);
@@ -1980,11 +1995,14 @@ pub fn buddy_ai_accounts_export(
         // 凭证副本（vault 回填后明文，仅内存）；导出前剥离设备级字段（与 Qoder 侧
         // 同口径：machine_id/machine_token 等同设备凭证，不随文件外流）
         let mut tokens = load_buddy_tokens(&state).get("tokens").cloned().unwrap_or_default();
-        if let Some(obj) = tokens.as_object_mut() {
-            for (_id, rec) in obj.iter_mut() {
-                if let Some(r) = rec.as_object_mut() {
-                    r.remove("machine_id");
-                    r.remove("machine_token");
+        // 审查修复（第5项）：导出前剥离 machine_id/machine_token——token store
+        // 正常不落设备指纹，历史版本/旁路写入存在时防泄漏（对齐 Qoder 侧 §5.10）
+        if let Some(map) = tokens.as_object_mut() {
+            map.retain(|id, _| selected_ids.contains(id));
+            for rec in map.values_mut() {
+                if let Some(obj) = rec.as_object_mut() {
+                    obj.remove("machine_id");
+                    obj.remove("machine_token");
                 }
             }
         }

@@ -129,7 +129,10 @@ pub fn dispatch(admin: &AdminState, name: &str, args: Value) -> Result<Value, St
         "client_profile_clear" => client_profile::client_profile_clear(state).and_then(to_json),
         // ==================== accounts（账号/分组/积分） ====================
         "accounts_list" => to_json(accounts::accounts_list(state)),
-        "accounts_export_raw" => accounts::accounts_export_raw(state),
+        "accounts_export_raw" => {
+            let ids: Option<Vec<String>> = opt_arg(&args, "ids")?;
+            accounts::accounts_export_raw(state, ids).and_then(to_json)
+        }
         "accounts_import" => {
             let content = arg(&args, "content")?;
             let only = opt_arg(&args, "only")?;
@@ -729,7 +732,8 @@ pub fn dispatch(admin: &AdminState, name: &str, args: Value) -> Result<Value, St
         }
         "workbuddy_accounts_export" => {
             let include_credentials = opt_arg(&args, "include_credentials")?;
-            workbuddy::workbuddy_accounts_export(state, include_credentials).and_then(to_json)
+            let ids: Option<Vec<String>> = opt_arg(&args, "ids")?;
+            workbuddy::workbuddy_accounts_export(state, include_credentials, ids).and_then(to_json)
         }
         "workbuddy_accounts_import" => {
             let payload = arg(&args, "payload")?;
@@ -833,10 +837,11 @@ pub fn dispatch(admin: &AdminState, name: &str, args: Value) -> Result<Value, St
             workbuddy::buddy_ai_credits_history(state, days).and_then(to_json)
         }
         "buddy_ai_accounts_export" => {
+            let ids: Option<Vec<String>> = opt_arg(&args, "ids")?;
             // 审查修复第二轮：含凭证导出走口令加密信封（对齐 qoder_accounts_export）
             let include_credentials = opt_arg(&args, "include_credentials")?;
             let password = opt_arg(&args, "password")?;
-            workbuddy::buddy_ai_accounts_export(state, include_credentials, password).and_then(to_json)
+            workbuddy::buddy_ai_accounts_export(state, include_credentials, password, ids).and_then(to_json)
         }
         "buddy_ai_accounts_import" => {
             let pool_json = arg(&args, "pool_json")?;
@@ -958,9 +963,11 @@ pub fn dispatch(admin: &AdminState, name: &str, args: Value) -> Result<Value, St
         }
         "qoder_oauth_cancel" => qoder::qoder_oauth_cancel().and_then(to_json),
         "qoder_accounts_export" => {
+            let ids: Option<Vec<String>> = opt_arg(&args, "ids")?;
             let include_credentials = opt_arg(&args, "include_credentials")?;
             let password = opt_arg(&args, "password")?;
-            qoder::qoder_accounts_export(state, include_credentials, password).and_then(to_json)
+            block_on_async(qoder::qoder_accounts_export(state, include_credentials, password, ids))
+                .and_then(to_json)
         }
         "qoder_accounts_import" => {
             let payload = arg(&args, "payload")?;
@@ -1027,11 +1034,6 @@ pub fn dispatch(admin: &AdminState, name: &str, args: Value) -> Result<Value, St
             codearts::codearts_settings_set(state, settings).and_then(to_json)
         }
         "codearts_accounts_list" => to_json(codearts::codearts_accounts_list(state)),
-        // 手动触发全池凭证续期（语义移植 main 3.9.8 / issue #236）：与调度
-        // codearts-refresh 同款逻辑（7h 惰性窗口内才真换新），跨进程锁互斥
-        "codearts_credentials_refresh" => {
-            codearts::codearts_credentials_refresh(state).and_then(to_json)
-        }
         "codearts_account_import_ak_sk" => {
             let name_ = opt_arg(&args, "name")?;
             let ak = arg(&args, "ak")?;
@@ -1051,7 +1053,16 @@ pub fn dispatch(admin: &AdminState, name: &str, args: Value) -> Result<Value, St
             let id = arg(&args, "id")?;
             codearts::codearts_account_remove(state, id).and_then(to_json)
         }
-        "codearts_accounts_export" => codearts::codearts_accounts_export(state).and_then(to_json),
+        "codearts_accounts_export" => {
+            let ids: Option<Vec<String>> = opt_arg(&args, "ids")?;
+            codearts::codearts_accounts_export(state, ids).and_then(to_json)
+        }
+        // 手动触发全池凭证续期（语义移植 main 3.9.8 / issue #236）：与调度
+        // codearts-refresh 同款逻辑（7h 惰性窗口内才真换新），跨进程锁互斥；
+        // async 命令走 block_on_async（续期逐账号走网络，避免阻塞当前线程）
+        "codearts_credentials_refresh" => {
+            block_on_async(codearts::codearts_credentials_refresh(state)).and_then(to_json)
+        }
         "codearts_accounts_import_preview" => {
             let content = arg(&args, "content")?;
             codearts::codearts_accounts_import_preview(state, content).and_then(to_json)

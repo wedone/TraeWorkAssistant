@@ -22,6 +22,7 @@ pub mod runtime;
 pub mod server;
 pub mod sse;
 pub mod status_page;
+pub mod trae_reconcile;
 pub mod unified_catalog;
 pub mod usage;
 pub mod wb_catalog;
@@ -161,6 +162,10 @@ pub struct ApiSharedState {
     pub wb_pseudo_stream: std::sync::atomic::AtomicBool,
     /// buddy-ai 档伪流式开关（独立配置，与 CN 档分开灰度）
     pub buddy_ai_pseudo_stream: std::sync::atomic::AtomicBool,
+    /// Trae 池伪流式开关（issue #241，默认关）：客户端 stream:true 时内部走
+    /// Trae 聚合管线，成功后合成 SSE 下发——流内 4054/断流/空完成全部可
+    /// 无损换号重试（原流式路径流中报错只能透传给客户端）
+    pub trae_pseudo_stream: std::sync::atomic::AtomicBool,
     /// WB 换号重试预算（issue #213 阶段2，0 = 旧行为：重试机会 = 池内账号数）
     pub wb_retry_budget: std::sync::atomic::AtomicU32,
     /// buddy-ai 档换号重试预算（同构独立配置）
@@ -320,6 +325,7 @@ pub(crate) fn test_shared_state(data_dir: std::path::PathBuf) -> ApiSharedState 
         buddy_ai_sticky_enabled: std::sync::atomic::AtomicBool::new(false),
         wb_pseudo_stream: std::sync::atomic::AtomicBool::new(false),
         buddy_ai_pseudo_stream: std::sync::atomic::AtomicBool::new(false),
+        trae_pseudo_stream: std::sync::atomic::AtomicBool::new(false),
         wb_retry_budget: std::sync::atomic::AtomicU32::new(0),
         buddy_ai_retry_budget: std::sync::atomic::AtomicU32::new(0),
         pseudo_keepalive_secs: std::sync::atomic::AtomicU64::new(5),
@@ -379,7 +385,9 @@ impl ApiSharedState {
         InflightGuard::acquire(&self.inflight)
     }
 
-    /// 伪流式开关判定（issue #213）：routes.rs 分流点用（无 WbView 上下文）
+    /// 伪流式开关判定（issue #213）：routes.rs 分流点用（无 WbView 上下文）。
+    /// issue #241：Trae 池开关独立（trae_pseudo_stream），不在此函数内——
+    /// Trae 分流点直接读该 AtomicBool
     pub fn pseudo_stream_on(&self, buddy_ai: bool) -> bool {
         let flag = if buddy_ai { &self.buddy_ai_pseudo_stream } else { &self.wb_pseudo_stream };
         flag.load(std::sync::atomic::Ordering::Relaxed)
@@ -571,6 +579,28 @@ impl ApiSharedState {
         // 入口取日（审查修复）：同请求的 cached_tokens 与请求统计落同一日期行
         let day = usage::today_key();
         guard.record_cached_in_on(bucket, &day, cached);
+        drop(guard);
+        self.usage_dirty
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((bucket, day));
+    }
+
+    /// 记录一次缓存回查 tokens 测量（issue #251：get_session_usage 账单按
+    /// session 差值对账的独立维度；input/cache 为同一账单快照的差值对，
+    /// 构成回查口径命中率分子/分母；双 0 不入账不标脏，对齐 record_usage_cached）
+    pub fn record_usage_reconciled(&self, bucket: usage::UsageBucket, input: u64, cached: u64) {
+        if input == 0 && cached == 0 {
+            return;
+        }
+        let mut guard = self
+            .usage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // 内部定日语义（注释修正，审查核对）：函数不接收日期参数，写入与标脏
+        // 落盘共用本次调用经 today_key() 取得的同一日期键（跨零点不分裂）
+        let day = usage::today_key();
+        guard.record_reconciled_in(bucket, &day, input, cached);
         drop(guard);
         self.usage_dirty
             .lock()
@@ -960,6 +990,15 @@ pub fn classify_error(status: u16, body: &str) -> ErrKind {
     if is_paid_restricted_error(body) {
         return ErrKind::PaidRestricted;
     }
+    // 4054「模型请求失败，请稍后重试」（issue #241）：上游模型侧瞬态过载，非
+    // 账号质量问题 → SoftRate 60s 短冷却。原兜底 400 → Client 会误杀健康账号
+    //（对齐 classify_wb_error/classify_wb_http_error 的 #212/#151 口径；Trae 池
+    // 400+4054 的同号重试/换号已由 retry_plan 承担，这里只影响冷却归类）。
+    // 置于显式配额/账号信号之后（审查修复）：复合文案（积分不足/账号受限等
+    // 附带「请稍后重试」）不得被劫持改判软冷却，硬限额/禁用优先
+    if retry::is_retry_later_error(body) {
+        return ErrKind::SoftRate;
+    }
     match status {
         401 => ErrKind::SessionDead,
         429 => ErrKind::SoftRate,
@@ -978,6 +1017,13 @@ pub fn classify_solo_error(code: i64, msg: &str) -> ErrKind {
     // "too many" 类词 → SoftRate 60s），削弱读超时/慢上游的熔断恢复能力
     if is_transport_read_err(code, msg) {
         return ErrKind::Server;
+    }
+    // 4054 精确码（issue #241）：上游模型侧瞬态过载，非账号质量问题 → SoftRate
+    // 60s 账号短冷却。原兜底 c>=400 → Client 10 分钟冷却会误杀健康账号（12 账号
+    // 池遇单模型持续 4054 会被逐步误杀到 no healthy account）；对齐
+    // classify_wb_error 的 #212/#151 口径
+    if code == 4054 {
+        return ErrKind::SoftRate;
     }
     // 1005: Plan 套餐额度用尽 → 12 小时冷却
     // 仅匹配 "plan limit/plan_limit/plan quota" 短语：宽泛 contains("plan") 会把
@@ -1009,6 +1055,13 @@ pub fn classify_solo_error(code: i64, msg: &str) -> ErrKind {
         || msg_lower.contains("exceeded")
         || msg_lower.contains("rate")
     {
+        return ErrKind::SoftRate;
+    }
+    // 短语兜底（issue #241，口径对齐 classify_wb_error）：code 未带 4054 的
+    // 「模型请求失败，请稍后重试」形态 → SoftRate。置于关键词分支之后，避免
+    // 复合文案（积分不足/token expired 等含「请稍后重试」）被劫持改判，
+    // 硬限额/会话失效优先
+    if retry::is_retry_later_error(msg) {
         return ErrKind::SoftRate;
     }
     match code {
@@ -1323,6 +1376,7 @@ mod inflight_tests {
             buddy_ai_model_cooldowns: Mutex::new(std::collections::HashMap::new()),
             wb_account_model_cooldowns: Mutex::new(std::collections::HashMap::new()),
             buddy_ai_account_model_cooldowns: Mutex::new(std::collections::HashMap::new()),
+            fallback_log_at: Mutex::new(std::collections::HashMap::new()),
             buddy_ai_probe_ts_ms: std::sync::atomic::AtomicI64::new(-1),
             buddy_ai_probe_ok: std::sync::atomic::AtomicI64::new(-1),
             wb_enabled: std::sync::atomic::AtomicBool::new(true),
@@ -1345,6 +1399,7 @@ mod inflight_tests {
             model_cooldowns: Mutex::new(std::collections::HashMap::new()),
             wb_pseudo_stream: std::sync::atomic::AtomicBool::new(false),
             buddy_ai_pseudo_stream: std::sync::atomic::AtomicBool::new(false),
+            trae_pseudo_stream: std::sync::atomic::AtomicBool::new(false),
             wb_retry_budget: std::sync::atomic::AtomicU32::new(0),
             buddy_ai_retry_budget: std::sync::atomic::AtomicU32::new(0),
             pseudo_keepalive_secs: std::sync::atomic::AtomicU64::new(5),
@@ -1362,7 +1417,6 @@ mod inflight_tests {
             wb_probe_ts_ms: std::sync::atomic::AtomicI64::new(-1),
             wb_probe_ok: std::sync::atomic::AtomicI64::new(-1),
             trae_jwt_refresh: None,
-            fallback_log_at: Mutex::new(std::collections::HashMap::new()),
         };
         {
             let _g = state.inflight_guard();
@@ -1458,6 +1512,50 @@ mod classify_tests {
         );
         assert_eq!(ErrKind::PaidRestricted.as_str(), "PaidRestricted");
         assert!(!ErrKind::PaidRestricted.unbinds_sticky());
+    }
+
+    /// 4054「模型请求失败，请稍后重试」（issue #241）：流内 solo 分类器补
+    /// 瞬态识别 → SoftRate 60s 短冷却，替换原 c>=400 → Client 10 分钟误杀
+    #[test]
+    fn t06_solo_4054_retry_later_soft_rate() {
+        // 精确码
+        assert_eq!(classify_solo_error(4054, "模型请求失败，请稍后重试。"), ErrKind::SoftRate);
+        assert_eq!(classify_solo_error(4054, ""), ErrKind::SoftRate);
+        // 短语兜底（code 未带 4054 的形态）
+        assert_eq!(
+            classify_solo_error(0, "模型请求失败，请稍后重试"),
+            ErrKind::SoftRate
+        );
+        // 数字边界：40540 不误撞（落既有 c>=500 → Server 保守口径，对齐 wb_route 测试）
+        assert_eq!(classify_solo_error(40540, "x"), ErrKind::Server);
+        // 排序防误判：硬限额优先于短语兜底（SessionDead 类在 solo 分类器走 code
+        // 兜底而非短语表，msg 仅有 token expired 词时未命中短语 → code 0 → Server
+        // 保守口径；短语的复合文案劫持防护由积分耗尽分支覆盖）
+        assert_eq!(classify_solo_error(0, "insufficient credit, 请稍后重试"), ErrKind::HardCredit);
+    }
+
+    /// classify_error HTTP 路径（issue #241）：400 + 4054 报文 → SoftRate 短冷却，
+    /// 对齐 classify_wb_http_error 的 #212/#151 口径
+    #[test]
+    fn t07_http_4054_retry_later_soft_rate() {
+        assert_eq!(
+            classify_error(400, "{\"code\":4054,\"msg\":\"模型请求失败，请稍后重试。\"}"),
+            ErrKind::SoftRate
+        );
+        // 数字边界：40540 归 400 → Client 既有口径
+        assert_eq!(classify_error(400, "{\"code\":40540}"), ErrKind::Client);
+        // 排序防误判（审查修复回归）：复合文案（积分不足/账号受限附带「请稍后
+        // 重试」）硬限额/禁用优先，不被 4054 短语劫持改判软冷却
+        assert_eq!(
+            classify_error(400, "insufficient credit, 请稍后重试"),
+            ErrKind::HardCredit
+        );
+        assert_eq!(
+            classify_error(400, "账号已被限制使用，请稍后重试"),
+            ErrKind::Forbidden
+        );
+        // 纯 4054 短语（无 code 键形态）仍命中软冷却
+        assert_eq!(classify_error(400, "模型请求失败，请稍后重试"), ErrKind::SoftRate);
     }
 }
 

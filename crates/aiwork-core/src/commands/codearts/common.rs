@@ -64,15 +64,18 @@ pub struct CodeartsSettings {
     pub auto_checkin: bool,
     #[serde(default = "default_checkin_hhmm")]
     pub checkin_hhmm: String,
+    /// 每日签到随机时刻开关（默认关 = 固定时刻调度；tasks/random_checkin.rs）
+    #[serde(default)]
+    pub checkin_random: bool,
     /// Token 定时续期开关（默认开）：调度器 codearts-refresh 按配置间隔惰性兜底
     /// 刷新临期 OAuth 凭证（lazy 7h 窗口；真正是否刷新由到期时间判定，轮换次数不增加）。
     /// 关闭后仅签到/同步等任务内部各自的刷新链路仍生效
     #[serde(default = "default_true")]
     pub token_renew_enabled: bool,
-    /// Token 续期调度间隔（小时，1..=6，默认 1；语义移植 main 3.9.8 / issue #236）：
-    /// STS 临时凭据有效期仅约 2h，旧默认 6h 长于凭据寿命——新导入的临期账号若
-    /// 无请求触发惰性刷新，可能在下一次调度前先过期。间隔必须 ≤6h（lazy 窗口 7h
-    /// > 间隔才保证任一 tick 必命中），非法值在调度器侧 clamp 回 1..=6
+    /// Token 续期调度间隔（小时，1..=6，默认 1；issue #236）：STS 临时凭据有效期
+    /// 仅约 2h，旧默认 6h 长于凭据寿命——新导入临期账号在无请求触发用时刷新时
+    /// 可能在下一次调度前先过期。间隔必须 ≤6h（lazy 窗口 7h > 间隔才保证必命中），
+    /// 非法值在调度器侧 clamp 回默认
     #[serde(default = "default_renew_interval_hours")]
     pub token_renew_interval_hours: i64,
     /// 官方用量数据同步模式（对齐各平台积分同步五模式，默认 daily）：
@@ -102,9 +105,8 @@ fn default_usage_sync_hhmm() -> String {
     "23:50".into()
 }
 
-/// Token 续期调度间隔默认 1h（语义移植 main 3.9.8 / issue #236）：STS 有效期约 2h，
-/// 1h 间隔保证任一临期账号在过期前至少被两个调度 tick 覆盖（间隔 > 寿命/2 时
-/// 单次失败就要等下一轮）
+/// Token 续期调度间隔默认 1h：STS 有效期约 2h，1h 间隔保证任一临期账号在
+/// 过期前至少被两个调度 tick 覆盖（间隔 > 寿命/2 时单次失败就要等下轮）
 fn default_renew_interval_hours() -> i64 {
     1
 }
@@ -114,6 +116,7 @@ impl Default for CodeartsSettings {
         Self {
             auto_checkin: true,
             checkin_hhmm: default_checkin_hhmm(),
+            checkin_random: false,
             token_renew_enabled: true,
             token_renew_interval_hours: default_renew_interval_hours(),
             usage_sync_mode: default_usage_sync_mode(),
@@ -232,6 +235,10 @@ pub fn codearts_settings_set(state: &AppState, patch: CodeartsSettings) -> Resul
     if patch.usage_sync_mode == "daily" {
         validate_hhmm(&patch.usage_sync_hhmm)?;
     }
+    // 续期间隔入口归一（与调度器 clamp 同口径）：手编 API 落 0/99 时设置页
+    // 回显与实际生效值不一致——保存即归一到 1..=6
+    let mut patch = patch;
+    patch.token_renew_interval_hours = patch.token_renew_interval_hours.clamp(1, 6);
     crate::store::db(&state.data_dir).kv_set("codearts_settings", &patch)
 }
 

@@ -33,11 +33,12 @@ export default function CodeArtsSettings() {
       (codeartsSettings.auto_checkin ?? true) !== (savedSnap.auto_checkin ?? true) ||
       (codeartsSettings.checkin_hhmm ?? '') !== (savedSnap.checkin_hhmm ?? '') ||
       (codeartsSettings.token_renew_enabled ?? true) !== (savedSnap.token_renew_enabled ?? true) ||
-      (codeartsSettings.token_renew_interval_hours ?? 1) !==
-        (savedSnap.token_renew_interval_hours ?? 1) ||
+      (codeartsSettings.token_renew_interval_hours ?? 1) !== (savedSnap.token_renew_interval_hours ?? 1) ||
       (codeartsSettings.usage_sync_mode ?? 'daily') !== (savedSnap.usage_sync_mode ?? 'daily') ||
       (codeartsSettings.usage_sync_hhmm ?? '') !== (savedSnap.usage_sync_hhmm ?? '') ||
-      (codeartsSettings.diag_enabled ?? false) !== (savedSnap.diag_enabled ?? false)
+      (codeartsSettings.diag_enabled ?? false) !== (savedSnap.diag_enabled ?? false) ||
+      // 审查修复：漏比较会致只切随机签到时 dirty 恒 false、保存按钮禁用（静默丢开关）
+      (codeartsSettings.checkin_random ?? false) !== (savedSnap.checkin_random ?? false)
     );
   }, [codeartsSettings, savedSnap]);
 
@@ -199,7 +200,19 @@ export default function CodeArtsSettings() {
                 <input
                   type="time"
                   className="input h-9 !w-32 pl-8 text-sm"
-                  disabled={settingsErr}
+                  disabled={
+                    settingsErr ||
+                    codeartsSettings?.checkin_random === true ||
+                    codeartsSettings?.auto_checkin === false
+                  }
+                  title={
+                    codeartsSettings?.checkin_random === true
+                      ? '已启用随机签到，签到时刻由系统随机规划'
+                      : codeartsSettings?.auto_checkin === false
+                        ? '签到已停用，启用后可编辑'
+                        : undefined
+                  }
+                  aria-label="CodeArts 签到时刻"
                   value={codeartsSettings?.checkin_hhmm ?? '10:15'}
                   onChange={(e) =>
                     setCodeartsSettings((s) =>
@@ -208,8 +221,23 @@ export default function CodeArtsSettings() {
                   }
                 />
               </div>
+              <label className="flex cursor-pointer items-center gap-1.5 text-sm">
+                <input
+                  type="checkbox"
+                  disabled={settingsErr}
+                  checked={codeartsSettings?.checkin_random ?? false}
+                  onChange={(e) =>
+                    setCodeartsSettings((s) =>
+                      s ? { ...s, checkin_random: e.target.checked } : s,
+                    )
+                  }
+                />
+                随机签到
+              </label>
               <span className="text-xs text-slate-400">
-                每天 {hhmm} 自动执行
+                {codeartsSettings?.checkin_random === true
+                  ? '开启：每天为每个账号规划随机签到时刻（白天为主，账号 ≥5 固定 1 个晚间），固定时刻不生效'
+                  : `每天 ${hhmm} 自动执行`}
               </span>
             </div>
           </div>
@@ -234,7 +262,7 @@ export default function CodeArtsSettings() {
             </label>
           </h3>
           <p className="mb-3 text-xs text-slate-400">
-            按所选间隔自动兜底刷新临期 OAuth 凭证（惰性判定：凭证到期前 7 小时窗口内才真正刷新，
+            应用运行期间按所选间隔自动兜底刷新临期 OAuth 凭证（惰性判定：凭证到期前 7 小时窗口内才真正刷新，
             轮换次数不因调度加密而增加）。无凭证的账号自动跳过；刷新失败 30 分钟后自动重试。
           </p>
           <div className="flex flex-wrap items-center gap-2">
@@ -363,6 +391,16 @@ export default function CodeArtsSettings() {
                 setCodeartsSettings((s) => (s ? { ...s, usage_sync_mode: v ? lastUsageModeRef.current : 'off' } : s)),
             },
           }}
+          // 随机签到开启或签到停用时锁定 codearts-checkin 固定时刻输入（与左列
+          // TaskRow disabled 同口径对齐；停用态对齐 main 审查修复：开关关 =
+          // 调度器不执行该任务）
+          timeLockedTitles={
+            codeartsSettings?.auto_checkin === false
+              ? { 'codearts-checkin': '签到已停用，启用后可编辑' }
+              : codeartsSettings?.checkin_random === true
+                ? { 'codearts-checkin': '随机签到已开启：按每日随机时刻执行，固定时刻不生效' }
+                : undefined
+          }
         />
       </div>
 
