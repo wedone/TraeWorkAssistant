@@ -4,7 +4,7 @@ import { Badge, EmptyState } from '../../components/ui';
 import ExpiryCalendar, { type ExpiryItem } from '../../components/ExpiryCalendar';
 import { PoolStatusBadge } from '../accounts/PoolStatusBadge';
 import { usePoolStatus } from '../../hooks/usePoolStatus';
-import { fmtCredits, dateStrToEndTs } from '../../lib/format';
+import { fmtCredits, dateStrToEndTs, UNPACKED_DIFF_EPS } from '../../lib/format';
 import { api } from '../../lib/tauri';
 import type { AccountView, CodeartsCreditsResult, CreditPackDetail, QoderCreditsResult, TraeExpiredEntsResult, WbCreditsResult } from '../../types';
 import type { PlatformScope } from './KpiRow';
@@ -114,7 +114,7 @@ export default function ExpiryTab({
         // 拉取失败（'failed'）→ 回退账号级汇总口径
         const packs = traePacks.get(a.user_id);
         const hasPacks = Array.isArray(packs);
-        const activePkgs = hasPacks ? packs.filter((p) => p.remaining > 0) : [];
+        const activePkgs = hasPacks ? packs.filter((p) => (p.remaining ?? 0) > 0) : [];
         const pkgRealExpires = activePkgs
           .filter((p) => p.expire_time > 0 && p.expire_time < PERPETUAL_TS)
           .map((p) => p.expire_time);
@@ -147,20 +147,24 @@ export default function ExpiryTab({
     if (scope === 'buddy') {
       for (const a of wbCredits?.accounts ?? []) {
         // 积分包数与 KPI「积分包总数」口径对齐：只计剩余 > 0 的包（已用完不计，审查遗留修复）
-        const activePkgs = (a.packages ?? []).filter((p) => p.remaining > 0);
+        const activePkgs = (a.packages ?? []).filter((p) => (p.remaining ?? 0) > 0);
         const expires = activePkgs
           .filter((p) => p.expire_ts != null && p.expire_ts > 0)
           .map((p) => p.expire_ts as number);
+        // issue #260：余额与包明细合计差额 > 1 时，到期日历会补一条「未随包下发的积分」
+        // 汇总条目 → 此处同步 +1，避免日历 2 条/明细行显示 1（对齐 Qoder plan 包口径）
+        const sumPkgs = (a.packages ?? []).reduce((s, p) => s + (p.remaining ?? 0), 0);
+        const unpacked = (a.balance ?? 0) - sumPkgs;
         out.push({
           key: `buddy-${a.user_id}`,
           platform: 'Buddy',
           name: a.name,
           balance: a.balance,
-          packages: activePkgs.length,
+          packages: activePkgs.length + (unpacked > UNPACKED_DIFF_EPS ? 1 : 0),
           nearestExpire: expires.length > 0 ? Math.min(...expires) : null,
           ok: a.ok,
           // issue #179：ok=true 但包明细空时后端携带诚实标注 message（如 local_quota
-          // 降级/上游形状变化），状态列不再恒显「正常」掩盖降级
+          // 降级/上游形状变化），状态列不再恒显「正常」掩盖降级；issue #260 差额同理
           status: a.ok ? a.message || '正常' : a.message || '查询失败',
           source: a.source,
           uid: a.user_id,
@@ -249,8 +253,9 @@ export default function ExpiryTab({
         const packs = traePacks.get(a.user_id);
         if (Array.isArray(packs)) {
           packs.forEach((p, i) => {
-            // 剩余积分为 0 的包（已用完）无到期提醒价值，过滤不展示（与 Buddy 同款防御）
-            if (p.remaining <= 0) return;
+            // 剩余积分为 0 的包（已用完）无到期提醒价值，过滤不展示（与 Buddy 同款防御）；
+            // remaining ?? 0 缺失口径与 Dashboard KPI 统一（移植 main a64f0157 审查问题7）
+            if ((p.remaining ?? 0) <= 0) return;
             items.push({
               key: `trae-${a.user_id}-pack-${i}`,
               label: `Trae · ${a.name} · ${p.source}`,
@@ -282,7 +287,7 @@ export default function ExpiryTab({
         // 与 creditDetail 已展示的包按「到期秒」去重——creditDetail.source 是归一化标签
         // 而 expired_ents.name 是上游原始包名，两接口名字口径不同，按名字匹配必然落空
         const packKeys = new Set(
-          (Array.isArray(packs) ? packs : []).filter((p) => p.remaining > 0).map((p) => p.expire_time),
+          (Array.isArray(packs) ? packs : []).filter((p) => (p.remaining ?? 0) > 0).map((p) => p.expire_time),
         );
         const expiredList =
           expiredEnts?.accounts.find((x) => x.user_id === a.user_id)?.expired ?? [];
@@ -301,15 +306,33 @@ export default function ExpiryTab({
     }
     if (scope === 'buddy') {
       for (const acc of wbCredits?.accounts ?? []) {
+        let sumPkgs = 0;
         for (const pkg of acc.packages ?? []) {
-          // 剩余积分为 0 的包（已用完）无到期提醒价值，过滤不展示
-          if (pkg.remaining <= 0) continue;
+          sumPkgs += pkg.remaining ?? 0;
+          // 剩余积分为 0 的包（已用完）无到期提醒价值，过滤不展示（缺失按 0 口径统一）
+          if ((pkg.remaining ?? 0) <= 0) continue;
           items.push({
-            key: `buddy-${acc.user_id}-${pkg.name}-${pkg.expire_ts ?? 0}`,
+            // 追加 remaining 区分同名包：dedup 弱键会放行「同名不同剩余」的补充包，
+            // 仅 name+expire_ts 组 key 会碰撞（issue #260 审查修复）
+            key: `buddy-${acc.user_id}-${pkg.name}-${pkg.expire_ts ?? 0}-${Math.round(pkg.remaining * 100)}`,
             label: `Buddy · ${acc.name} · ${pkg.name}`,
             kind: '积分包',
             expire_ts: pkg.expire_ts,
             note: `剩余 ${pkg.remaining.toFixed(2)} / 总 ${(pkg.total ?? 0).toFixed(2)}`,
+          });
+        }
+        // issue #260：余额与包明细合计差额 > 1 时补一条汇总条目——上游只给部分包打
+        // PackageCode 时其余积分只存在于 summary 分类汇总行/聚合容量，逐包明细缺失
+        // 会静默少显（如余额 6160.13 vs 明细仅 500 的体验版包）；expire_ts=null 由
+        // ExpiryCalendar 以「到期未知」段位兜底展示
+        const unpacked = (acc.balance ?? 0) - sumPkgs;
+        if (unpacked > UNPACKED_DIFF_EPS) {
+          items.push({
+            key: `buddy-${acc.user_id}-unpacked`,
+            label: `Buddy · ${acc.name} · 未随包下发的积分`,
+            kind: '积分包',
+            expire_ts: null,
+            note: `余额 ${(acc.balance ?? 0).toFixed(2)} − 包明细合计 ${sumPkgs.toFixed(2)} = ${unpacked.toFixed(2)}（上游无逐包到期明细）`,
           });
         }
       }
@@ -357,8 +380,8 @@ export default function ExpiryTab({
     if (scope === 'codearts') {
       for (const acc of codeartsCredits?.accounts ?? []) {
         // 套餐拆分条目（对齐官方「套餐与用量」页两项口径）：上游无逐包到期时间（end_date
-        // 为账号级），包级条目 expire_ts 缺省 → 日历以「长期有效」段位展示，账号级到期
-        // 时间兜底一条汇总条目
+        // 为账号级），包级条目 expire_ts 缺省 → 日历以「到期未知」段位展示（issue #260
+        // 起不再被静默过滤），账号级到期时间兜底一条汇总条目
         if ((acc.basic_remain ?? acc.basic_amount ?? 0) > 0) {
           items.push({
             key: `codearts-${acc.user_id}-basic`,
@@ -427,7 +450,7 @@ export default function ExpiryTab({
                 <th className="px-4 py-2 text-left">平台</th>
                 <th className="px-4 py-2 text-left">账号</th>
                 <th className="px-4 py-2 text-right">可用积分</th>
-                <th className="px-4 py-2 text-right" title="Trae = 积分包 + 会员包计数；Buddy/Qoder = 剩余 > 0 的包数；CodeArts = 订购套餐 + 活动福利（剩余 > 0，与 KPI 口径一致）">
+                <th className="px-4 py-2 text-right" title="Trae = 积分包 + 会员包计数；Buddy = 剩余 > 0 的包数（余额与明细有差额时 +1 汇总条目，issue #260）；Qoder = 剩余 > 0 的包数（含 Plan 回退条目）；CodeArts = 订购套餐 + 活动福利（剩余 > 0，与 KPI 口径一致）">
                   积分包
                 </th>
                 <th className="px-4 py-2 text-right">最近到期</th>

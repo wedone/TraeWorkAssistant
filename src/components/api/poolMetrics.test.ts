@@ -11,9 +11,15 @@ import type {
   WorkBuddyAccountView,
 } from '../../types';
 
-/** 最小 Trae 账号（仅单测所需字段，池键 = user_id；group_id 供分组筛选口径） */
-const trae = (user_id: string, general_credits: number | null, group_id: string | null = null) =>
-  ({ user_id, general_credits, group_id }) as AccountView;
+/** 最小 Trae 账号（仅单测所需字段，池键 = user_id；group_id 供分组筛选口径，
+ *  credits_fetched_at = 积分快照文件级采集时间 Unix 秒，issue #261） */
+const trae = (
+  user_id: string,
+  general_credits: number | null,
+  group_id: string | null = null,
+  credits_fetched_at: number | null = null,
+) =>
+  ({ user_id, general_credits, group_id, credits_fetched_at }) as AccountView;
 
 /** 最小 Buddy 账号（仅单测所需字段，池键 = id） */
 const wb = (id: string, has_credential: boolean, credits_balance: number | null) =>
@@ -192,6 +198,74 @@ describe('computePoolMetrics（资源总览多池摘要口径）', () => {
     expect(m.dispatchHealth.trae).toMatchObject({ pooled: 1, healthy: 1, available: 0, unknown: 1 });
     const zero = computePoolMetrics({ enabled_uids: ['u1'] }, [trae('u1', 0)], [], []);
     expect(zero.dispatchHealth.trae).toMatchObject({ available: 0, unknown: 0, creditBlocked: 1 });
+  });
+
+  it('各池保留积分 per-pool 化：本池显式值优先，未设置跟随全局（移植 main a64f0157）', () => {
+    const now = Date.parse('2026-12-03T00:00:00Z');
+    const fresh = '2026-12-02T23:00:00Z';
+    const healthWb = (id: string, credits: number | null) =>
+      ({ id, has_credential: true, credits_balance: credits, credits_fetched_at: fresh, needs_relogin: false }) as WorkBuddyAccountView;
+    // 显式值 20 < 全局 50：余额 35 在显式口径下可用（若错误跟随全局 50 则被拦截）
+    const pool = { enabled_uids: [], wb_enabled: true, wb_reserve_credits: 20 } as ApiPoolFile;
+    const m = computePoolMetrics(pool, [], [healthWb('a', 35)], [], [], [], [], [], 50, now);
+    expect(m.dispatchHealth.buddy).toMatchObject({ available: 1, creditBlocked: 0, reserveBlocked: 0 });
+    // 显式 0 = 关闭本池过滤：余额 10 仍可用（全局 50 会拦截）
+    const off = computePoolMetrics(
+      { enabled_uids: [], wb_enabled: true, wb_reserve_credits: 0 } as ApiPoolFile,
+      [], [healthWb('a', 10)], [], [], [], [], [], 50, now,
+    );
+    expect(off.dispatchHealth.buddy).toMatchObject({ available: 1, creditBlocked: 0, reserveBlocked: 0 });
+    // 未设置（缺省）跟随全局 50：余额 35 被拦截
+    const follow = computePoolMetrics(
+      { enabled_uids: [], wb_enabled: true } as ApiPoolFile,
+      [], [healthWb('a', 35)], [], [], [], [], [], 50, now,
+    );
+    expect(follow.dispatchHealth.buddy).toMatchObject({ creditBlocked: 1, reserveBlocked: 1 });
+    // Trae 池显式值同样生效（enabled_uids 命中 u1，general_credits=35，显式 40 拦截）
+    const traePool = {
+      enabled_uids: ['u1'],
+      trae_reserve_credits: 40,
+    } as ApiPoolFile;
+    const mt = computePoolMetrics(
+      traePool,
+      [trae('u1', 35, null, Date.parse(fresh) / 1000)],
+      [], [], [], [], [], [], 50, now,
+    );
+    expect(mt.dispatchHealth.trae).toMatchObject({ creditBlocked: 1, reserveBlocked: 1 });
+  });
+
+  it('节点健康：Trae 快照采集时间可判定 reserve（issue #261）：新鲜=可用，陈旧=未知，缺省=未知', () => {
+    const now = Date.parse('2026-12-03T00:00:00Z');
+    const freshSec = Math.floor(Date.parse('2026-12-02T23:00:00Z') / 1000);
+    const staleSec = Math.floor(Date.parse('2026-12-01T00:00:00Z') / 1000);
+    // 新鲜快照 + reserve=50：余额 100 可用，余额 10 低于保留阈值被排除
+    const mixed = computePoolMetrics(
+      { enabled_uids: ['u1', 'u2'] },
+      [trae('u1', 100, null, freshSec), trae('u2', 10, null, freshSec)],
+      [], [], [], [], [], [], 50, now,
+    );
+    expect(mixed.dispatchHealth.trae).toMatchObject({ pooled: 2, healthy: 2, available: 1, unknown: 0, reserveBlocked: 1 });
+    // 陈旧快照（> 24h）：不把正余额断言为可用，保持未知
+    const stale = computePoolMetrics({ enabled_uids: ['u1'] }, [trae('u1', 100, null, staleSec)], [], [], [], [], [], [], 50, now);
+    expect(stale.dispatchHealth.trae).toMatchObject({ available: 0, unknown: 1 });
+    // 无 reserve（=0）时新鲜快照直接可用
+    const noReserve = computePoolMetrics({ enabled_uids: ['u1'] }, [trae('u1', 100, null, freshSec)], [], [], [], [], [], [], 0, now);
+    expect(noReserve.dispatchHealth.trae).toMatchObject({ available: 1, unknown: 0 });
+  });
+
+  it('节点健康：Trae 采集时间边界（issue #261）：未来时间戳=未知，恰好 24h=新鲜，credits=reserve=排除', () => {
+    const now = Date.parse('2026-12-03T00:00:00Z');
+    const nowSec = Math.floor(now / 1000);
+    const pool = { enabled_uids: ['u1'] } as ApiPoolFile;
+    // 未来时间戳（时钟偏移）：与后端 reserve_filter_active 同语义，判不新鲜
+    const future = computePoolMetrics(pool, [trae('u1', 100, null, nowSec + 3600)], [], [], [], [], [], [], 50, now);
+    expect(future.dispatchHealth.trae).toMatchObject({ available: 0, unknown: 1 });
+    // now - fetched 恰好等于 24h：<= 边界仍判新鲜
+    const exact24h = computePoolMetrics(pool, [trae('u1', 100, null, nowSec - 24 * 3600)], [], [], [], [], [], [], 50, now);
+    expect(exact24h.dispatchHealth.trae).toMatchObject({ available: 1, unknown: 0 });
+    // credits 恰好等于 reserve：<= 保留阈值被排除
+    const exactReserve = computePoolMetrics(pool, [trae('u1', 50, null, nowSec - 3600)], [], [], [], [], [], [], 50, now);
+    expect(exactReserve.dispatchHealth.trae).toMatchObject({ available: 0, unknown: 0, reserveBlocked: 1 });
   });
 
   it('Qoder 池：fail-open = 全部含凭证账号入池（无独立白名单），无凭证账号永不入池', () => {

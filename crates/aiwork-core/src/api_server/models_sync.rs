@@ -137,14 +137,44 @@ fn backfill_functions(mut list: Vec<ModelOption>) -> (Vec<ModelOption>, bool) {
 /// SQLite 化（P2）：data/api_models.json → kv `api_models`（热路径单行 SELECT+解析，
 /// 替代原 mtime 解析缓存；旧根路径兼容迁移由启动迁移器完成）。
 pub fn load_models(data_dir: &Path) -> Vec<ModelOption> {
-    // 热路径缓存（批次 A）：resolve_target / 目录聚合每请求读取
-    super::config_cache::get_or_load(data_dir, "api_models", || {
-        load_models_uncached(data_dir)
-    })
+    // 热路径缓存（批次 A）：resolve_target / 目录聚合每请求读取。
+    // 可失败版（2026-12 审查 M，移植 main a64f0157）：读库瞬时失败不得折成空
+    // Vec——空列表会让 fetch_official（官网模型同步，整键 kv_set 覆写 api_models）
+    // 抹掉用户同步落库的模型列表（含 rate/context/function 运营字段）；fail-open
+    // 沿用旧快照/仅内存兜底
+    super::config_cache::get_or_load_fallible(
+        data_dir,
+        "api_models",
+        || load_models_uncached_checked(data_dir),
+        || Vec::new(),
+    )
 }
 
-fn load_models_uncached(data_dir: &Path) -> Vec<ModelOption> {
-    let list: Vec<ModelOption> = crate::store::db(data_dir).kv_get("api_models");
+/// 严格版读取（三态，R1 纪律，移植 main a64f0157 审查 M）：①读库失败 → Err 上抛
+/// （fail-open 沿用旧快照）；②无键 = 真空库 → Ok(空) 走默认写入（语义不变）；
+/// ③存量行存在但解析失败 = 行损坏 → 同样 Err 上抛——不得折成空列表走 default_models
+/// 整键覆写，否则与读失败折空同源，会把用户同步落库的模型列表（含 rate/context/
+/// function 运营字段）整体抹掉。旧实现 unwrap_or_default 把 ②③ 合并，属 fail-open 漏判。
+/// Err 路径先落 app_log 再上抛（二轮复审 L1）：config_cache 只 eprintln（容器 stdout），
+/// docker 部署下运维主查询面是 app.log——读失败折空表「Trae 列表匹配不上」的降级形态
+/// 必须在管理面日志可见
+fn load_models_uncached_checked(data_dir: &Path) -> Result<Vec<ModelOption>, String> {
+    let list: Vec<ModelOption> = match crate::store::db(data_dir).kv_get_raw_checked("api_models") {
+        Err(e) => {
+            fs_utils::app_log(data_dir, &format!("api_models 读库失败（沿用旧快照兜底，本次读得空列表）: {e}"));
+            return Err(e);
+        }
+        // 无键 = 真空库：空列表触发下方默认写入
+        Ok(None) => Vec::new(),
+        Ok(Some(raw)) => match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = format!("api_models 存量行损坏（解析失败），放弃默认覆写: {e}");
+                fs_utils::app_log(data_dir, &msg);
+                return Err(msg);
+            }
+        },
+    };
     if !list.is_empty() {
         // 历史数据兼容：存量条目 function 为空 → 一次性回填写回（见 backfill_functions）；
         // 写库失败不阻塞读取（下次启动重试）。无需 invalidate：loader 返回值即本轮缓存内容
@@ -156,13 +186,13 @@ fn load_models_uncached(data_dir: &Path) -> Vec<ModelOption> {
                 fs_utils::app_log(data_dir, "模型目录历史数据兼容：已回填 function 视图字段");
             }
         }
-        return upgraded;
+        return Ok(upgraded);
     }
     let defaults = default_models();
     if let Err(e) = crate::store::db(data_dir).kv_set("api_models", &defaults) {
         fs_utils::app_log(data_dir, &format!("模型列表默认配置写入失败: {e}"));
     }
-    defaults
+    Ok(defaults)
 }
 
 /// 官方模型内部黑名单（非用户可见的 agent/内部配置）
@@ -294,6 +324,8 @@ pub fn fetch_official(data_dir: &Path, accounts: AccountsFile) -> Result<Vec<Mod
 
     let mut last_err = String::new();
     let mut parsed: Option<Vec<ModelOption>> = None;
+    let mut accepted_diag: Option<FilterDiag> = None;
+    let mut empty_diag: Option<FilterDiag> = None;
     for (account, device_id, machine_id) in &candidates {
         // 版本与设备指纹按账号取：绑定实机档案时用真机值，否则实例内置值
         let uid = account.user_id.as_deref().unwrap_or("");
@@ -337,22 +369,32 @@ pub fn fetch_official(data_dir: &Path, accounts: AccountsFile) -> Result<Vec<Mod
 
         match resp {
             Ok(r) => match into_string(r) {
-                Ok(text) => match parse_official(&text) {
-                    Ok(list) if !list.is_empty() => {
+                Ok(text) => match parse_official_diag(&text) {
+                    Ok((list, diag)) if !list.is_empty() => {
                         parsed = Some(list);
+                        accepted_diag = Some(diag);
                         break;
                     }
-                    Ok(_) => last_err = "官网返回模型列表为空".into(),
+                    // 全部被过滤也留诊断：区分「服务端未下发」与「本地过滤全杀」（issue #262）
+                    Ok((_, diag)) => {
+                        empty_diag.get_or_insert(diag);
+                        last_err = "官网返回模型列表为空".into();
+                    }
                     Err(e) => last_err = e,
                 },
                 Err(e) => last_err = e,
             },
             Err(ureq::Error::Status(code, r)) => {
-                // 401 等：换下一个账号重试
+                // 401 等：换下一个账号重试；保留状态码供下方 401/code 1001 指引判定
                 let detail = into_string(r).unwrap_or_default();
                 last_err = format!("HTTP {code}: {}", detail.chars().take(160).collect::<String>());
             }
             Err(e) => last_err = format!("请求失败: {e}"),
+        }
+    }
+    if parsed.is_none() {
+        if let Some(d) = empty_diag {
+            crate::fs_utils::app_log(data_dir, &format!("官网模型同步解析为空：{}", d.summary()));
         }
     }
 
@@ -373,9 +415,12 @@ pub fn fetch_official(data_dir: &Path, accounts: AccountsFile) -> Result<Vec<Mod
     crate::store::db(data_dir).kv_set("api_models", &list)?;
     // 写路径显式失效（批次 A）：官网同步结果即时生效
     super::config_cache::invalidate(data_dir, "api_models");
-    fs_utils::app_log(
+    let diag_line = accepted_diag
+        .map(|d| d.summary())
+        .unwrap_or_else(|| "无过滤诊断".into());
+    crate::fs_utils::app_log(
         data_dir,
-        &format!("官网模型列表同步成功: {} 个模型", list.len()),
+        &format!("官网模型列表同步成功: {} 个模型；{}", list.len(), diag_line),
     );
     Ok(list)
 }
@@ -490,11 +535,72 @@ const PRIMARY_FUNCTIONS: [&str; 4] = ["solo_agent", "chat_v3", "builder", "build
 /// 实测覆盖 98 模型 × 4 视图与客户端两张选择器截图零误差。
 const CONTEXT_MAX_MIN: u64 = 250_000;
 
+/// 过滤诊断（issue #262）：按剔除原因计数，「同步不全」类问题可直接对照
+/// 服务端原始返回定位丢在哪一层（fetch_official 成功/为空日志共用）。
+/// 代际与 invis 两类附样例 id（代际样例含 max 值），其余计数即可定位
+/// （移植 main 73522870，issue #262）
+#[derive(Default)]
+struct FilterDiag {
+    accepted: usize,
+    internal: usize,
+    custom_echo: usize,
+    invisible: usize,
+    switch_off: usize,
+    label_empty: usize,
+    /// 代际阈值剔除总数（与样例解耦：样例封顶 16 条，计数不失真）
+    gen_count: usize,
+    /// "id(max=200000)" / "id(max=缺失)" 形态样例（封顶 16 条）
+    gen_filtered: Vec<String>,
+    invisible_ids: Vec<String>,
+}
+
+impl FilterDiag {
+    fn summary(&self) -> String {
+        let samples = |v: &[String], total: usize| -> String {
+            if v.is_empty() {
+                return String::new();
+            }
+            let mut s = format!(" [{}]", v.iter().take(8).cloned().collect::<Vec<_>>().join(", "));
+            if total > 8 {
+                s.push_str(&format!(" 等{total}个"));
+            }
+            s
+        };
+        let mut s = format!(
+            "过滤诊断: 收录 {} | internal={} custom={} invis={} switch={} label空={} 代际阈值={}",
+            self.accepted,
+            self.internal,
+            self.custom_echo,
+            self.invisible,
+            self.switch_off,
+            self.label_empty,
+            self.gen_count
+        );
+        let g = samples(&self.gen_filtered, self.gen_count);
+        if !g.is_empty() {
+            s.push_str(" 代际剔除样本");
+            s.push_str(&g);
+        }
+        let i = samples(&self.invisible_ids, self.invisible);
+        if !i.is_empty() {
+            s.push_str(" invis样本");
+            s.push_str(&i);
+        }
+        s
+    }
+}
+
+/// 旧签名兼容包装（现仅测试使用，标注 cfg(test) 避免 dead_code），诊断版见 parse_official_diag
+#[cfg(test)]
+fn parse_official(text: &str) -> Result<Vec<ModelOption>, String> {
+    parse_official_diag(text).map(|(list, _)| list)
+}
+
 /// 解析 batch_get_detail_param 响应：跨 function 合并、按客户端可见性过滤、去重。
 /// 合并时按 PRIMARY_FUNCTIONS 优先级记录来源视图到 `function` 字段（该 function 名
 /// 即上游 llm_utils_chat 接受的请求值）——官方新上架模型路由免改代码的数据来源；
 /// 带 __dev 内部名的条目视为「可调用实证」，替换分支以提供最终胜出条目的视图为准
-fn parse_official(text: &str) -> Result<Vec<ModelOption>, String> {
+fn parse_official_diag(text: &str) -> Result<(Vec<ModelOption>, FilterDiag), String> {
     let root: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("解析失败: {e}"))?;
     let fcs = root
         .get("function_configs")
@@ -513,6 +619,7 @@ fn parse_official(text: &str) -> Result<Vec<ModelOption>, String> {
 
     let mut result: Vec<ModelOption> = Vec::new();
     let mut seen: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    let mut diag = FilterDiag::default();
     for fc in ordered_fns {
         let Some(items) = fc.get("config_info_list").and_then(|v| v.as_array()) else {
             continue;
@@ -521,6 +628,7 @@ fn parse_official(text: &str) -> Result<Vec<ModelOption>, String> {
         for ci in items {
             let id = ci.get("config_name").and_then(|v| v.as_str()).unwrap_or("").trim();
             if id.is_empty() || is_internal(id) {
+                diag.internal += 1;
                 continue;
             }
             // 自定义模型回显剔除：用户自建（custom_* 前缀）与服务端自定义预设
@@ -534,12 +642,18 @@ fn parse_official(text: &str) -> Result<Vec<ModelOption>, String> {
                     .and_then(|v| v.as_array())
                     .map_or(false, |a| !a.is_empty())
             {
+                diag.custom_echo += 1;
                 continue;
             }
             if ci.get("is_invisible_to_user").and_then(|v| v.as_bool()).unwrap_or(false) {
+                diag.invisible += 1;
+                if diag.invisible_ids.len() < 16 {
+                    diag.invisible_ids.push(id.to_string());
+                }
                 continue;
             }
             if ci.get("config_switch").and_then(|v| v.as_bool()) == Some(false) {
+                diag.switch_off += 1;
                 continue;
             }
             let label = ci
@@ -549,6 +663,7 @@ fn parse_official(text: &str) -> Result<Vec<ModelOption>, String> {
                 .unwrap_or("")
                 .trim();
             if label.is_empty() {
+                diag.label_empty += 1;
                 continue;
             }
             // 当代代际判定（客户端可见性核心规则，见 CONTEXT_MAX_MIN 注释）
@@ -557,6 +672,13 @@ fn parse_official(text: &str) -> Result<Vec<ModelOption>, String> {
                 .and_then(|c| c.get("max"))
                 .and_then(|v| v.as_u64());
             if ctx_max.map_or(true, |m| m < CONTEXT_MAX_MIN) {
+                diag.gen_count += 1;
+                if diag.gen_filtered.len() < 16 {
+                    let max = ctx_max
+                        .map(|m| m.to_string())
+                        .unwrap_or_else(|| "缺失".into());
+                    diag.gen_filtered.push(format!("{id}(max={max})"));
+                }
                 continue;
             }
             let has_dev = ci
@@ -611,12 +733,55 @@ fn parse_official(text: &str) -> Result<Vec<ModelOption>, String> {
             }
         }
     }
-    Ok(result)
+    diag.accepted = result.len();
+    Ok((result, diag))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 严格版读取三态（审查 M3 回归，移植 main a64f0157）：①无键 = 真空库 →
+    /// Ok(默认列表) 并写库；②存量行损坏（非法 JSON）→ Err 上抛（阻断 default
+    /// 整键覆写，保护用户同步的模型列表）；③正常存量行 → 原样返回 + 缺 function 回填
+    #[test]
+    fn load_models_uncached_checked_tri_state() {
+        let dir = std::env::temp_dir().join(format!("models_sync_checked_{}", std::process::id()));
+
+        // ① 无键：真空库 → 默认列表 + 落库
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ok = load_models_uncached_checked(&dir).unwrap();
+        assert!(!ok.is_empty(), "真空库应返回默认模型列表");
+        assert!(crate::store::db(&dir).kv_get_raw("api_models").is_some(), "默认列表应写库");
+
+        // ③ 正常存量行：原样返回（含缺 function 回填）
+        let user_list = serde_json::json!([
+            {"id": "user-synced", "label": "User Synced", "function": "solo_agent"}
+        ]);
+        crate::store::db(&dir).kv_set("api_models", &user_list).unwrap();
+        let ok2 = load_models_uncached_checked(&dir).unwrap();
+        assert_eq!(ok2.len(), 1);
+        assert_eq!(ok2[0].id, "user-synced");
+        assert_eq!(ok2[0].function, "solo_agent");
+
+        // ② 存量行损坏（非合法 JSON）→ Err，且不得触发默认覆写
+        crate::store::db(&dir)
+            .kv_set_raw("api_models", "{corrupted")
+            .unwrap();
+        let err = match load_models_uncached_checked(&dir) {
+            Err(e) => e,
+            Ok(_) => panic!("存量行损坏必须 Err 上抛，不得折空列表走默认覆写"),
+        };
+        assert!(err.contains("损坏"), "损坏归因: {err}");
+        // 覆写阻断验证：读回原始内容仍是损坏串（未被 default_models 替换）
+        assert_eq!(
+            crate::store::db(&dir).kv_get_raw("api_models").as_deref(),
+            Some("{corrupted"),
+            "默认列表不得覆盖损坏行（fail-closed 保护用户数据）"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn function_override_solo_agent_models() {
@@ -973,5 +1138,43 @@ mod tests {
         let (_, ctx2, ctx_max2, _, _) = extract_meta(&ci_max_only);
         assert_eq!(ctx2, None, "仅 max 时 dev 槽为 None，不回落声明值");
         assert_eq!(ctx_max2, Some(1_000_000));
+    }
+
+    /// 过滤诊断计数与样例封顶（issue #262，移植 main 73522870）：
+    /// gen_count 计数不受样例 16 条封顶影响，summary 的「等N个」反映真实总数而非样例数
+    #[test]
+    fn parse_official_diag_counts_and_sample_cap() {
+        let mut items = Vec::new();
+        for i in 0..20 {
+            items.push(serde_json::json!({
+                "config_name": format!("legacy-{i}"),
+                "display_config": { "display_name": format!("Legacy-{i}") },
+                "context_window_tokens": { "max": 100000 }
+            }));
+        }
+        items.push(serde_json::json!({
+            "config_name": "hidden-one",
+            "is_invisible_to_user": true,
+            "display_config": { "display_name": "Hidden" }
+        }));
+        items.push(serde_json::json!({
+            "config_name": "glm-5.3",
+            "display_config": { "display_name": "GLM-5.3" },
+            "context_window_tokens": { "dev": 200000, "max": 1000000 },
+            "model_detail_list": [{ "model_name": "glm-5.3__dev" }]
+        }));
+        let text = serde_json::json!({
+            "function_configs": [{ "function": "solo_agent", "config_info_list": items }]
+        })
+        .to_string();
+        let (list, diag) = parse_official_diag(&text).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(diag.gen_count, 20, "计数不受样例封顶影响");
+        assert_eq!(diag.gen_filtered.len(), 16, "样例封顶 16 条");
+        assert_eq!(diag.invisible, 1);
+        let s = diag.summary();
+        assert!(s.contains("代际阈值=20"), "{s}");
+        assert!(s.contains("等20个"), "{s}");
+        assert!(s.contains("invis样本 [hidden-one]"), "{s}");
     }
 }

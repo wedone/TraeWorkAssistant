@@ -39,14 +39,40 @@ function toneOf(days: number): 'red' | 'amber' | 'slate' {
 const PERPETUAL_TS = 4102444800;
 
 export default function ExpiryCalendar({ items, emptyHint }: { items: ExpiryItem[]; emptyHint?: string }) {
-  const sorted = useMemo(
-    () =>
-      items
-        .filter((i) => i.expire_ts != null)
-        .sort((a, b) => (a.expire_ts ?? 0) - (b.expire_ts ?? 0))
-        .slice(0, 30),
-    [items],
-  );
+  // expire_ts=null（上游无到期数据，issue #260）不再静默过滤——排序置末尾，
+  // 以「到期未知」段位展示（此前过滤会让「余额有值、明细缺失」完全不可见）。
+  const MAX_ROWS = 30;
+  // 真实条目保底配额：未知条目再多（多账号差额/CodeArts 包级条目可达 ≥30），
+  // 也给最近到期的真实条目（含已过期/即将到期）留 5 行——真实到期是最具
+  // 行动价值的预警，不得被「到期未知」段位整体挤出
+  const REAL_FLOOR = 5;
+  // 截断算法（移植 main a64f0157 审查问题3 一次到位）：已知项与未知项分开处理——
+  // ① 已知项单独排序（比较器只见非 null 值，双 null 相减 NaN 消除）后截断，
+  //    被截断的恒是最远的已知到期项，不再误伤置末的「到期未知」；
+  // ② 未知条目不占截断名额、全量展示（expire_ts=null 无倒计时语义，溢出无害）；
+  // ③ 真实条目保底 REAL_FLOOR：未知/包级条目 ≥30 时反向挤光全部真实到期预警
+  //    的极端形态不得发生。合计行数无硬上限（未知全量展示优先于上限恒等式，
+  //    未知 >25 时合计可超 MAX_ROWS，见下方 knownQuota 注释）；已知项超限时补
+  //    「另有 N 条已知到期项未展示」提示
+  const { sorted, hiddenKnown, shownKnownCount } = useMemo(() => {
+    const known = items.filter(
+      (it): it is ExpiryItem & { expire_ts: number } => it.expire_ts != null,
+    );
+    const unknown = items.filter((it) => it.expire_ts == null);
+    known.sort((a, b) => a.expire_ts - b.expire_ts);
+    // 已知配额 = 上限 − 未知条数，但不低于保底；未知条目本身超上限时已知配额
+    // 取保底（合计可能略超 30——未知全量展示优先级高于上限恒等式，与「不占
+    // 截断名额」语义一致）
+    const knownQuota = Math.max(MAX_ROWS - unknown.length, REAL_FLOOR);
+    const shownKnown = known.slice(0, knownQuota);
+    return {
+      sorted: [...shownKnown, ...unknown],
+      hiddenKnown: known.length - shownKnown.length,
+      // 实际展示的已知条数（knownQuota 被 REAL_FLOOR 钳制时不等于 MAX_ROWS，
+      // 页脚提示须用真实值，避免「仅显示最近 30 条」与实际 5 条不符）
+      shownKnownCount: shownKnown.length,
+    };
+  }, [items]);
 
   if (sorted.length === 0) {
     return (
@@ -59,9 +85,10 @@ export default function ExpiryCalendar({ items, emptyHint }: { items: ExpiryItem
   return (
     <div className="space-y-2">
       {sorted.map((it) => {
-        const perpetual = it.expire_ts! >= PERPETUAL_TS;
-        const days = daysUntil(it.expire_ts!);
-        const expired = !perpetual && days <= 0;
+        const unknown = it.expire_ts == null;
+        const perpetual = it.expire_ts != null && it.expire_ts >= PERPETUAL_TS;
+        const days = it.expire_ts != null ? daysUntil(it.expire_ts) : Number.POSITIVE_INFINITY;
+        const expired = !unknown && !perpetual && days <= 0;
         return (
           <div
             key={it.key}
@@ -72,7 +99,7 @@ export default function ExpiryCalendar({ items, emptyHint }: { items: ExpiryItem
               className={
                 expired
                   ? 'shrink-0 text-rose-500'
-                  : !perpetual && days <= 7
+                  : !unknown && !perpetual && days <= 7
                     ? 'shrink-0 text-amber-500'
                     : 'shrink-0 text-slate-400'
               }
@@ -83,14 +110,19 @@ export default function ExpiryCalendar({ items, emptyHint }: { items: ExpiryItem
             </div>
             <Badge tone="slate">{it.kind}</Badge>
             <span className={expired ? 'text-xs font-medium text-rose-500' : 'text-xs text-slate-500'}>
-              {perpetual ? '长期' : fmtDate(it.expire_ts!)}
+              {unknown ? '—' : perpetual ? '长期' : fmtDate(it.expire_ts!)}
             </span>
-            <Badge tone={perpetual ? 'slate' : toneOf(days)}>
-              {perpetual ? '长期有效' : expired ? '已过期' : days <= 7 ? `即将到期 ${days} 天` : `剩 ${days} 天`}
+            <Badge tone={unknown || perpetual ? 'slate' : toneOf(days)}>
+              {unknown ? '到期未知' : perpetual ? '长期有效' : expired ? '已过期' : days <= 7 ? `即将到期 ${days} 天` : `剩 ${days} 天`}
             </Badge>
           </div>
         );
       })}
+      {hiddenKnown > 0 && (
+        <p className="py-1.5 text-center text-xs text-slate-400">
+          另有 {hiddenKnown} 条已知到期项未展示（已显示最近 {shownKnownCount} 条已知项）
+        </p>
+      )}
     </div>
   );
 }

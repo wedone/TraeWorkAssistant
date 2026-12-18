@@ -74,6 +74,11 @@ export interface AccountView {
   general_credits: number | null;
   /** Work 积分（product_id == 209）剩余 */
   work_credits: number | null;
+  /** 积分快照文件级采集时间（remaining_credits.json updated_at，Unix 秒——注意与
+   *  Buddy/Qoder/BuddyAI/CodeArts 视图同名字段（RFC3339 字符串）形态不同，勿直接
+   *  互传；一次刷新全量写入。调度中心 reserve 新鲜度判定数据源，issue #261；
+   *  缺省 undefined = 老后端未下发，按快照未知处理） */
+  credits_fetched_at?: number | null;
   /** 本周期积分包总额度（credits_limit 合计；到期日历「剩余 X / 总 Y」口径） */
   total_credits?: number | null;
   /** 套餐身份（Free / Lite / Pro ...，来自 ide_user_pay_status 缓存） */
@@ -495,6 +500,18 @@ export interface DeviceConflictGroup {
   accounts: DeviceConflictAccount[];
 }
 
+/** 设备绑定分布（issue #270 账号页预警数据源）：按真实凭证 / 合成身份 / 伪设备归组 */
+export interface DeviceBindingStat {
+  device_id: string;
+  /** real=本机真实客户端凭证 / synthetic=per-uid 合成身份 / derived=派生或捕获伪设备 */
+  source: 'real' | 'synthetic' | 'derived';
+  bound_accounts: number;
+  account_names: string[];
+  /** 服务端确认绑定超限（负面标记，轮转跳过） */
+  saturated: boolean;
+  saturated_since: string | null;
+}
+
 export interface CreditsDailySnapshot {
   date: string;
   total: number;
@@ -792,6 +809,13 @@ export interface ApiPoolFile {
   codearts_group_ids?: string[];
   /** CodeArts 池标签筛选；空 = 不限 */
   codearts_tag_ids?: string[];
+  /** 各池账号保留剩余积分阈值（issue #91 per-pool 化）：剩余 ≤ 阈值的账号暂停参与本池调度；
+   * null/缺省 = 未单独设置（跟随全局 dispatch_policy.reserve_credits）；0 = 关闭本池过滤 */
+  trae_reserve_credits?: number | null;
+  wb_reserve_credits?: number | null;
+  qoder_reserve_credits?: number | null;
+  buddy_ai_reserve_credits?: number | null;
+  codearts_reserve_credits?: number | null;
 }
 
 /** 用量统计计数（按模型/账号/Key 维度，T1） */
@@ -1394,6 +1418,8 @@ export interface QoderAccountView {
   note: string;
   credits_balance: number | null;
   credits_fetched_at: string | null;
+  /** 最早积分包到期时间缓存（Unix 秒；null = 无到期信息，老后端缺省 undefined） */
+  credits_expire_at?: number | null;
   has_credential: boolean;
   /** 共享标签 tag id 列表（老后端缺省 undefined） */
   tags?: string[];

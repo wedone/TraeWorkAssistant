@@ -661,13 +661,18 @@ pub fn account_delete(
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let store = crate::store::db(&state.data_dir);
-        // R1 写回链 fail-closed（审查 M）：读失败折空表会让空基线整表覆写清掉
-        // 全部设备映射——清理是数据卫生操作，读失败跳过本次清理（不中断删除主流程）
+        // 严格版 fail-closed（2026-12 审查 M-2，移植 main 30f92669）：读失败真正跳过
+        // 「设备指纹清理」这一步——此前 Err 分支落日志后又宽松回退继续读改写，单行
+        // 损坏形态下会基于「部分基线」整表覆写（坏行静默丢弃），与日志宣称的「跳过
+        // 清理」相悖。仅跳过本清理块，后续 synthetic 身份/分组/标签/池清理照常执行
+        //（账号本体已在上方 vault 步骤删除，提前 return 会残留成员关系）
         match crate::store::docs::device_map_load_checked(&store) {
-            Err(e) => {
+            Err(_) => {
                 fs_utils::app_log(
                     &state.data_dir,
-                    &format!("账号 {user_id} device_map 读基线失败，跳过本次设备指纹清理（防空表整表覆写）：{e}"),
+                    &format!(
+                        "账号 {user_id} 设备指纹清理前 device_map 读取失败，本次跳过设备条目清理（其余账号条目不受影响，留待人工修复）"
+                    ),
                 );
             }
             Ok(mut map) => {
@@ -1193,7 +1198,28 @@ pub fn fetch_credit_detail(state: &AppState, user_id: String) -> Result<CreditDe
 
 /// 获取单个账号的剩余积分（实时请求 API）
 /// 内部走网络请求（最长 120s），调用方按 async 派发。
+/// 与批量刷新共用 REFRESH_CREDITS_LOCK 互斥（二轮审查修复）：本函数同为
+/// 「整表 load → 更新 → 整表 save」的进程内写者，不互斥时与 impl 分钟级扫描
+/// 并发会用旧基线整表覆盖（丢他方窗口内写入 + 无条件续命 updated_at）
 pub fn fetch_remaining_credits(state: &AppState, user_id: String) -> Result<f64, String> {
+    // try_lock fail-fast（2026-12-16 三轮审查 M-1）：调用方是 admin 桥接命令（UI
+    // 单账号「刷新积分」按钮），批量 impl 持锁做分钟级逐账号扫描期间，阻塞等待
+    // 会表现为前端请求长时间无响应乃至超时——竞争时立即报「忙」返回。正确性
+    // 无损：批量轮本身会刷新该账号（本轮结果随即落库回写池），UI 稍后重试即可。
+    // Poisoned 与 Busy 分开判定（移植 main a64f0157 审查 R2）：Poisoned 说明前
+    // 持锁方 panic（毒化后 try_lock 恒 Err，不作区分会把一次性 panic 固化成
+    // 「单账号刷新永久失败」且文案误导为批量刷新进行中）——poisoned 走 into_inner
+    // 复用锁（对齐批量 impl 的恢复纪律，毒化是罕见异常态），仅 Busy 才 fail-fast
+    let _refresh_guard = match REFRESH_CREDITS_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .try_lock()
+    {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            return Err("积分快照批量刷新进行中，请稍后再试".to_string());
+        }
+    };
     let accounts = crate::vault::load_accounts(state);
     let account = accounts
         .accounts
@@ -1203,8 +1229,10 @@ pub fn fetch_remaining_credits(state: &AppState, user_id: String) -> Result<f64,
     let jwt = &account.jwt;
     let dev = resolve_device(state, &user_id);
     let stats = calc_remaining_credits(jwt, &dev)?;
-    // 写入缓存
-    let mut rc: RemainingCreditsFile = crate::store::docs::remaining_credits_load(&crate::store::db(&state.data_dir));
+    // 写入缓存——读基线走严格版（R1 写回链 fail-closed，2026-12-16 审查）：
+    // 读失败折 Default 参与「整表 load → 改 → 整表 save」会把全部账号快照清空
+    let mut rc: RemainingCreditsFile =
+        crate::store::docs::remaining_credits_load_checked(&crate::store::db(&state.data_dir))?;
     rc.credits.insert(user_id.clone(), stats.total);
     rc.general.insert(user_id.clone(), stats.general);
     rc.work.insert(user_id.clone(), stats.work);
@@ -1250,12 +1278,28 @@ pub fn refresh_remaining_credits(state: &AppState) -> Result<usize, String> {
     refresh_remaining_credits_impl(state)
 }
 
+/// 快照刷新互斥（2026-12 审查 C-M3，移植 main 30f92669；二轮审查补单账号写者）：
+/// 批量刷新为「整表 load → 逐账号分钟级扫描 → 整表 save」，调度器定时任务 /
+/// 签到后刷新 / UI 刷新可并发——后写者用旧基线整表覆盖会丢窗口内他方写入
+///（账号增删、他方 per-uid 更新），并对上游重复全量扫描。进程内互斥（跨进程写
+/// 本表现无入口）；覆盖全部四个进程内写者：批量 impl、单账号 fetch_remaining_credits
+///、trae-credits-snapshot 调度任务、预估/保鲜钩子（后两者经 impl 生效）
+static REFRESH_CREDITS_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+
 /// 刷新实现（供命令层与 `--task-run refresh-credits` CLI 任务共用）：
 /// 逐账号查询积分包 → 回写 remaining_credits.json → 按 CycleStartTime 归日口径
 /// 重算 credits_daily.json 快照（今日 earned + API 可见历史修正）。
 pub fn refresh_remaining_credits_impl(state: &AppState) -> Result<usize, String> {
+    let _refresh_guard = REFRESH_CREDITS_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let accounts = crate::vault::load_accounts(state);
-    let mut rc: RemainingCreditsFile = crate::store::docs::remaining_credits_load(&crate::store::db(&state.data_dir));
+    // 读基线走严格版（R1 写回链 fail-closed，2026-12-16 审查）：本表是「整表
+    // load → 改 → 整表 save」写回链的基线，读失败折 Default 会在落库时清空
+    // 全部账号积分快照（冷却表宽松读此处仅做展示性判定，失败语义无害）
+    let mut rc: RemainingCreditsFile =
+        crate::store::docs::remaining_credits_load_checked(&crate::store::db(&state.data_dir))?;
     let cd: AccountCooldownsFile = crate::store::docs::account_cooldowns_load(&crate::store::db(&state.data_dir));
     let mut ok_count = 0usize;
     // 解冻 uid 收集（审查 P4 两阶段回写 + 移植 main 8628629 快照比对）：查询流程含
@@ -1345,6 +1389,14 @@ pub fn refresh_remaining_credits_impl(state: &AppState) -> Result<usize, String>
                 }
             }
             Err(e) => {
+                // 设备绑定超限负面标记接线（2026-12 审查 C-M1，移植 main 30f92669）：
+                // 积分查询是设备超限最先暴露的路径（23:40 快照/UI 刷新/签到后刷新），
+                // 此前仅签到流程标记——超限后轮转继续误选已满凭证直到下次签到。
+                // 与 trae_checkin 同口径：原始 message 判定（humanize 之前），命中即
+                // 标记该请求设备
+                if crate::tasks::trae_checkin::is_device_limit_message(&e) {
+                    crate::commands::oauth::note_device_limit_hit(state, &dev.device_id, &e);
+                }
                 crate::fs_utils::app_log(
                     &state.data_dir,
                     &format!("获取剩余积分失败 [{}]: {}", a.name, e),
@@ -1352,13 +1404,30 @@ pub fn refresh_remaining_credits_impl(state: &AppState) -> Result<usize, String>
             }
         }
     }
-    rc.updated_at = Some(fs_utils::now_iso());
+    // 快照新鲜度信号收敛（2026-12 审查 B-M1，移植 main 30f92669）：仅本轮至少一个
+    // 账号采集成功才刷新 updated_at——全失败刷新会给陈旧余额「续命」24h，reserve
+    // 过滤与前端新鲜度判定（credits_fetched_at 同源）共受污染信号，设备/网络故障
+    // 期间快照陈旧却被判新鲜，保留积分防线形同虚设
+    if ok_count > 0 {
+        rc.updated_at = Some(fs_utils::now_iso());
+    }
     crate::store::docs::remaining_credits_save(&crate::store::db(&state.data_dir), &rc)?;
 
     // issue #67（移植 main@36d628f）：网关运行中把新积分快照回写池内条目（expire_first
     // 等策略读取的是池内快照；只写库不回写池 → 秃号持续被选中）。docker 适配：网关
-    // 常驻经 gateway_shared 判定，无需 runtime 句柄传参
-    crate::commands::api_server::push_credits_if_running(state);
+    // 常驻经 gateway_shared 判定，无需 runtime 句柄传参。
+    // 2026-12-16 审查 H-1：纳入 ok_count>0 门——池侧 update_credits_snapshot 对
+    // 快照中每个 uid 无条件拨新 credits_fetched_at，全失败轮次无条件回写会把陈旧
+    // 余额在池侧「续命」，架空上面「全失败不刷新 updated_at」的 DB 层防线（reserve
+    // 过滤与前端新鲜度判定读的是池侧时间戳）。全失败时池侧保留旧时间戳 → 按陈旧
+    // 判定 fail-closed。
+    // 移植 main a64f0157（R2 裁决项①逐 uid 门控）：部分成功轮次仅回写本轮真实
+    // 采集成功的 uid（synced_uids 现成可用）——池侧对命中 uid 无条件拨新
+    // credits_fetched_at，把「本轮查询失败、余额未变」的账号也判「新鲜」会让
+    // reserve 过滤 fail-open，与 updated_at 的 ok_count 门控同口径
+    if ok_count > 0 {
+        crate::commands::api_server::push_credits_if_running(state, Some(&synced_uids));
+    }
 
     // 记录每日积分快照（total / earned / consumed + 逐账号 earned 维度）
     record_daily_snapshot(state, &rc, &pack_earned_by_uid, &synced_uids, &attempted_uids);
@@ -2152,6 +2221,10 @@ pub fn build_account_views(state: &AppState) -> Vec<AccountView> {
 
     let now_ts = chrono::Local::now().timestamp();
     let tag_map = crate::store::docs::account_tags_map(&crate::store::db(&state.data_dir));
+    // 积分快照文件级采集时间（issue #261，移植 main 73522870）：文件级对全体账号
+    // 生效且循环内不变，提升到循环外只解析一次（与池装配同一 parse_ts_loose 宽容
+    // 解析，历史无偏移裸串也可解析）；None = 从未刷新过积分快照
+    let credits_fetched_at = rc.updated_at.as_deref().and_then(fs_utils::parse_ts_loose);
     let mut out = Vec::new();
     for a in &accounts.accounts {
         let uid = a
@@ -2253,6 +2326,7 @@ pub fn build_account_views(state: &AppState) -> Vec<AccountView> {
             auth_saved_at: a.auth_saved_at.clone(),
             // 共享标签（account_tags 表联表填充，不落账号持久化结构，D3）
             tags: tag_map.get(&uid).cloned().unwrap_or_default(),
+            credits_fetched_at,
         });
     }
     out

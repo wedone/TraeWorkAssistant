@@ -129,6 +129,9 @@ pub fn dispatch(admin: &AdminState, name: &str, args: Value) -> Result<Value, St
         "client_profile_clear" => client_profile::client_profile_clear(state).and_then(to_json),
         // ==================== accounts（账号/分组/积分） ====================
         "accounts_list" => to_json(accounts::accounts_list(state)),
+        // device_binding_stats（issue #270，移植 main 007ef7bc）：设备绑定分布统计，
+        // 账号页绑定超限预警横幅数据源（impl 设 pub 供本桥接层调用）
+        "device_binding_stats" => to_json(oauth::device_binding_stats_impl(state)),
         "accounts_export_raw" => {
             let ids: Option<Vec<String>> = opt_arg(&args, "ids")?;
             accounts::accounts_export_raw(state, ids).and_then(to_json)
@@ -310,6 +313,14 @@ pub fn dispatch(admin: &AdminState, name: &str, args: Value) -> Result<Value, St
 
         // ==================== api_server（网关管理） ====================
         "pool_list" => to_json(api_server_cmd::pool_list(state)),
+        // 清除某池「账号保留剩余积分」显式值，恢复跟随全局（issue #91 per-pool 化）
+        "pool_reserve_reset" => {
+            // 缺参显式报错（审查 L-4）：空串落进「未知资源池: 」文案可读性差
+            let pool = opt_arg::<String>(&args, "pool")?
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "参数错误: pool_reserve_reset 缺少 pool 参数（trae|buddy|qoder|buddy-ai|codearts）".to_string())?;
+            to_json(api_server_cmd::pool_reserve_reset(state, pool))
+        }
         "pool_set" => {
             let uids = opt_arg::<Vec<String>>(&args, "uids")?.unwrap_or_default();
             let strategy = opt_arg(&args, "strategy")?;
@@ -369,6 +380,12 @@ pub fn dispatch(admin: &AdminState, name: &str, args: Value) -> Result<Value, St
             let codearts_sticky_ttl_secs = opt_arg(&args, "codearts_sticky_ttl_secs")?;
             let codearts_hedge_threshold_ms = opt_arg(&args, "codearts_hedge_threshold_ms")?;
             let codearts_sticky_enabled = opt_arg(&args, "codearts_sticky_enabled")?;
+            // 各池账号保留剩余积分阈值（issue #91 per-pool 化）；None = 保留原值
+            let trae_reserve_credits = opt_arg(&args, "trae_reserve_credits")?;
+            let wb_reserve_credits = opt_arg(&args, "wb_reserve_credits")?;
+            let qoder_reserve_credits = opt_arg(&args, "qoder_reserve_credits")?;
+            let buddy_ai_reserve_credits = opt_arg(&args, "buddy_ai_reserve_credits")?;
+            let codearts_reserve_credits = opt_arg(&args, "codearts_reserve_credits")?;
             api_server_cmd::pool_set(
                 state,
                 uids,
@@ -423,6 +440,11 @@ pub fn dispatch(admin: &AdminState, name: &str, args: Value) -> Result<Value, St
                 codearts_sticky_ttl_secs,
                 codearts_hedge_threshold_ms,
                 codearts_sticky_enabled,
+                trae_reserve_credits,
+                wb_reserve_credits,
+                qoder_reserve_credits,
+                buddy_ai_reserve_credits,
+                codearts_reserve_credits,
             )
             .and_then(to_json)
         }
