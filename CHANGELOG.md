@@ -6,6 +6,49 @@
 
 ---
 
+## [1.7.7] · 2026-12-22 · 语义移植 main 14b13249 => 96a8ffc5（思考链透传完善 + 安静 EOF 截断 + 模型冷却归因可观测 + WB 签到显式 permanent + 前端守卫补齐）
+
+> 跳过桌面/OS 专属项：Tauri 2.12.7 升级与 tao teardown 退出兜底（714f6487，桌面壳专属）。升版 3.9.14 不适用（本分支版本自管）。
+
+### 新功能
+- **模型冷却归因与 Retry-After（issue #289）**：Qoder 模型级冷却 429 补标准 `Retry-After` 头（Agent CLI 等标准客户端自动退避，消除秒级重试风暴）；冷却表补归因（上游排队/限流 / 上游 5xx / 首字超时），429 文案区分上游现象与工具故障；池级冷却同步带头；「资源总览」新增模型冷却卡片（15s 轮询，到期自动探测恢复）。
+- **WB 目录同步 401 根治（issue #287，PR #286）**：目录同步 `X-User-Id` 改用上游真 uid（池键 wb-xxx ≠ 上游 uid），自动反查顺延选号，缺真 uid 的旧条目不再恒 401；非 200 诊断补 uid_hint。
+- **思考链透传（issue #285，PR #284 + c0e4207a 审查完善）**：`reasoning_content` 三出口补齐——伪流式 512 切片下发、Responses 聚合投影 reasoning item、真流式 reasoning 增量先于 message（锁定 output_index 防交错漂移）。
+
+### 修复与加强
+- **安静 EOF 截断语义（issue #280）**：非流式聚合（OpenAI/Anthropic）与伪流式收尾对「有 payload 但未见 done」的安静截断按 `length` / `max_tokens` 收尾，不再伪装自然结束。
+- **Trae 透传收窄**：纯 custom 模型组不再被 Trae 透传分支截胡。
+- **WB 签到显式 permanent 字段（M16 回提配套）**：刷新失败按 `RefreshFail` 类型在事件产出点定格 `permanent` + `fail_kind=permanent_auth`，调度器与随机签到结构化优先、子串仅兜底——刷新瞬时失败不再被文案反推成当日永久失败丢失自愈窗口（调度判定与 wb_checkin 单源化）。
+- **防御加固五项（954d87d1）**：探针循环 catch_unwind panic 恢复；relay 有界通道（64）背压防内存放大；日志去重上限与 saturating_add 溢出钳制（本分支已有等价实现）。
+- **前端保存链守卫补齐（d3a87ed7）**：五页保存回读纳入刷新序号守卫、reset 在途禁用保存、CodeArts loadPool+回读双序号、Qoder 补 refreshSeqRef；积分徽标对齐后端新鲜度口径（陈旧快照 fail-open 不判死，杜绝「界面不就绪、实际取得到号」反向盲点）。
+
+### 验证
+- `cargo test --workspace`（1269+13 通过 / 0 失败 / 16 忽略）/ `cargo check` 零警告 / `npx tsc --noEmit` 零错误 / `vitest` 95 用例全过。
+
+---
+
+## [1.7.6] · 2026-12-21 · 语义移植 main a64f0157 => 14b13249（Buddy 国际版签到改版 + WB 池禁用归因与 401 循环治理 + 截断语义保留 + CodeArts 逐包到期）
+
+> 跳过桌面/OS 专属项：DSH 接入引导（生态接入页 `EcoAccess.tsx`，本分支无该组件）、豆包。
+
+### 新功能
+- **Buddy 国际版签到改版（#275）**：主路径改「活动状态探测 → Daily check-in 领取」两步新接口，未领取即自动领取、已领取如实报告；探测失败或活动未开放时回落原活跃六步链保底，未取得领取回执不再冒充成功。
+- **WB 池禁用归因与重新启用（#278）**：Buddy 账号页徽标升级为「会话失效（红）/ 上游限制（橙）」归因展示（联表 `wb_pool_diagnose` 3s 轮询），运行期禁用账号提供「重新启用」（先探测凭证刷新，成功才复位恢复调度）；单账号池 401 循环根因修复——运行期禁用不参与池配置指纹（巡检不再误判漂移触发热重载清空禁用态），刷新后短时复发 401 推送账号告警（24h 防重），Edge HTML 401 归类 SoftRate 跳过 SwitchKey 换号链。
+- **截断语义保留（#280）**：上游断流/传输掐断收尾帧按 `length` / `max_tokens` 标记截断，不再伪装自然结束。
+- **CodeArts 增强**：到期日历补逐包到期（活动福利按最近签到 +24h 锚定、订购套餐锚定官方统计周期末，下发 `basic/bonus_expire_est` 估算字段 + 页底到期口径提示条）；`codearts_diag` 补 credit/page、credit/overview、BSS 免费资源额度、portal token 四组探针；上游未启用/池空等 503 错误提示补「资源调度」页具体操作路径。
+
+### 修复与加强
+- **WB 池禁用镜像接线修复（全量审查）**：移植位与 docker 装配语义对齐（docker 镜像：运行态禁用=`sync_disabled`、落库禁用=`disabled`，与 main 字段互换）——note_error/note_refresh_invalid 运行期禁用统一写 `sync_disabled`（不参与池配置指纹，60s 巡检全量重建不再抹除禁用态/清零冷却，单账号 401 死循环根因闭合）；`wb_pool_reenable` 改 per-uid 三态契约（账号不在池/落库禁用显式报错，需重登不强启，复位时一并清除 refresh_invalid 残留）；前端徽标与「重新启用」入口按镜像口径对调（落库禁用→「登录失效」指引重登，运行态禁用→按真实归因展示恢复入口）；五态画像/硬冷却/软冷却统计与 `clear_cooldowns` 补齐 `sync_disabled` 口径，diagnose 运行态归因按真实 reason 透出（对齐 routes 503 统计）。
+- **OAuth 回调竞窗加固（TOCTOU + CAS）**：回调解析入口合并为单次会话快照（防并发签发覆盖竞窗放行直传回调）；`oauth_login` 收尾清理改 CAS（仅清本回调对应会话，防误杀并发新登录）；device_id 日志脱敏统一走 `tail8` 自由函数（chars 迭代防 UTF-8 边界 panic）。
+- **调度与换源**：积分到期过滤仅对新鲜快照生效（陈旧到期值 fail-open，周期切换窗口不再误杀真实有余额账号）；CN chat_base 对齐官方桌面 `www.workbuddy.cn`（PR #279）；换源结论不再携带上游 detail；uid 生成失败 fail-closed 拒绝落库。
+- **前端保存链加固（五页）**：Trae / Buddy / BuddyAI / CodeArts / Qoder「恢复跟随全局」按钮补并发禁用，reset 在途时保存按钮同步禁用（封死 reset/保存交错致 UI-DB 分叉）；Trae / Buddy / BuddyAI / CodeArts 保存成功后回读池快照（回读带序号守卫，防并发乱序旧快照覆盖）；BuddyAI onBlur 保存链补 seq 守卫、基线失效 NaN 同步与 reset 无条件复位。
+- **第三轮全量复审加固**：池运行态热禁用（`sync_disabled`）补全前端接线——池健康条（Trae/Buddy/Qoder/CodeArts 调度页）、账号行/到期日历徽标、可用数与积分统计全部对齐后端 `pool::selectable` 口径（运行态禁用不再显示「就绪」或计入可用，消除「界面就绪、实际取不到号」盲点）；`app_log_once` 去重集补 1024 上限（含动态变量消息不再无界增长，`vault::log_once` 统一委托复用）；WB 探针启动目录替换块补 panic 隔离（对齐巡检线程恢复模式，不再静默杀死探活线程）；畸形超大 `Retry-After` 预钳 7d + saturating_add 防 i64 溢出。
+
+### 验证
+- `cargo test --workspace`（1243+13 通过 / 0 失败 / 16 忽略）/ `cargo check -p aiwork-core --tests` 零错误 / `npx tsc --noEmit` 零错误 / `vitest` 95 用例全过。
+
+---
+
 ## [1.7.5] · 2026-12-17 · 语义移植 main 30f92669 => a64f0157（各池保留积分独立设置 + 两轮审查修复）
 
 > 跳过桌面/OS 专属项：豆包全链路、profile、switcher、更新器、main.rs、portable 打包、CodeArts 计划任务注册。

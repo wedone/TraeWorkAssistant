@@ -8,7 +8,7 @@ import { withMinDelay } from '../../lib/delay';
 import { copyText } from '../../lib/clipboard';
 import { buildModelCopySnippet } from '../../components/api/clientExamples';
 import { gatewayBaseUrl } from '../../lib/gateway';
-import { PoolHealthBadges } from '../../components/api/PoolHealthBadges';
+import { PoolHealthBadges, rfc3339ToUnixSecs } from '../../components/api/PoolHealthBadges';
 import type {
   ApiPoolFile,
   CodeartsAccountView,
@@ -64,9 +64,17 @@ export default function CodeArtsApiService() {
   // 在位」→ 追加 poolReserveReset 真清除（pool_set 的 None = 保留原值语义下清空
   // 输入永远清不掉 DB 旧值）
   const loadedCaReserveRef = useRef<number | null>(null);
+  // 池快照序号（审查修复③，双守卫）：loadPool 与保存回读两路 poolFile 写者共用
+  // poolLoadSeq 时间轴，每次发起自增，仅最新发起者可写——回读发起晚于 poolSet
+  // 落库必新于在途加载快照（自增即令其过期），堵「旧快照晚到覆盖新值」；
+  // poolSaveSeq 单独约束保存回读：被后续保存取代的回读不得落池
+  const poolLoadSeq = useRef(0);
+  const poolSaveSeq = useRef(0);
   const [poolFile, setPoolFile] = useState<ApiPoolFile | null>(null);
   const [groups, setGroups] = useState<GroupView[]>([]);
   const [savingPool, setSavingPool] = useState(false);
+  // 池保留积分 reset 按钮 in-flight（docker 批审查修复）：并发禁用防与保存链交错
+  const [reserveResetSaving, setReserveResetSaving] = useState(false);
   const [clearingCooldowns, setClearingCooldowns] = useState(false);
   const [cooldownConfirm, setCooldownConfirm] = useState(false);
   const [metaClearConfirm, setMetaClearConfirm] = useState(false);
@@ -223,8 +231,11 @@ export default function CodeArtsApiService() {
 
   const loadPool = async (manual = false) => {
     setRefreshingPool(true);
+    const seq = ++poolLoadSeq.current;
     try {
       const pool = await withMinDelay(api.apiServer.poolList());
+      // 乱序守卫：期间有更新的 loadPool/保存回读启动则本次作废（finally 照常收尾）
+      if (seq !== poolLoadSeq.current) return;
       setPoolFile(pool);
       setEnabledUids(new Set(pool.codearts_enabled_uids ?? []));
       setPoolGroups(new Set(pool.codearts_group_ids ?? []));
@@ -248,9 +259,11 @@ export default function CodeArtsApiService() {
         .catch(() => {});
     } catch {
       // 初始化加载失败静默保留空列表；手动点击刷新失败需给出提示
-      if (manual) toast('error', '加载账号池失败，请重试');
+      // （过期请求不弹：已被更新加载/保存回读取代的失败属背景噪声）
+      if (manual && seq === poolLoadSeq.current) toast('error', '加载账号池失败，请重试');
     } finally {
-      setRefreshingPool(false);
+      // 仅当前序号才收 refreshingPool（过期请求早退时不抢最新请求的进行中态）
+      if (seq === poolLoadSeq.current) setRefreshingPool(false);
     }
   };
 
@@ -367,6 +380,33 @@ export default function CodeArtsApiService() {
         }
       }
       loadedCaReserveRef.current = caReserveCredits;
+      // 保存成功后回读池文件快照（docker 批审查修复，H-3/M-3 同款）：页面常驻期间
+      // 他端改过池配置（含 poolFile.enabled_uids 透传项与 *_reserve_credits 显式值）
+      // 时，本页旧快照下次保存会原样回传覆盖——回读保鲜 poolFile 并同步显式值快照。
+      // 必须在上方 ref=编辑态 之后执行（对抗审查修复：回读在前会被编辑态覆盖，
+      // M-3 防误清他端值在本页失效；对齐 Buddy 页先本地后回读顺序，回读最后写入
+      // 收敛 DB 真值。try/catch 吞错：回读失败不阻塞保存结果，下次刷新自愈）
+      // 序号守卫（审查修复③，双守卫）：回读发起即自增 poolLoadSeq——在途手动
+      // 加载的快照发起早于 poolSet 落库，晚于回读 resolve 时不得用旧快照覆盖
+      // 落库后真值；poolSaveSeq 保证仅最新一次保存的回读可落池
+      const lseq = ++poolLoadSeq.current;
+      const sseq = ++poolSaveSeq.current;
+      try {
+        const pf = await api.apiServer.poolList();
+        if (lseq === poolLoadSeq.current && sseq === poolSaveSeq.current) {
+          setPoolFile(pf);
+          loadedCaReserveRef.current = pf.codearts_reserve_credits ?? null;
+        }
+      } catch {
+        /* 快照同步失败不阻塞保存结果，下次刷新自愈 */
+      } finally {
+        // 审查修复（loading 永挂，对齐 ApiService 页）：回读发起即令在途
+        // loadPool 过期，其 finally 守卫（seq!==current 不收口）会跳过收
+        // refreshingPool——若回读是最新发起者且无人再触发 loadPool（刷新按钮
+        // 已被 refreshingPool 禁用），进行中态永挂；此处「回读仍是最新发起者」
+        // 时兜底收口（已被更新的加载取代时不抢，交给最新者收口）
+        if (lseq === poolLoadSeq.current) setRefreshingPool(false);
+      }
     } catch (err) {
       toast('error', `保存账号池失败：${String(err)}`);
     } finally {
@@ -462,7 +502,7 @@ export default function CodeArtsApiService() {
   // 池指标：可用 = 健康且未冷却（仅运行中可得实时值）；活跃 = 当日被调度使用；池内 = 入池白名单
   const todayKey = new Date().toLocaleDateString('sv-SE');
   const availableCount = running
-    ? poolStatus.filter((p) => !p.cooling && !p.disabled).length
+    ? poolStatus.filter((p) => !p.cooling && !p.disabled && !p.sync_disabled).length
     : null;
   const activeToday =
     usage.find((d) => d.date === todayKey)?.accounts.filter((a) => a.requests > 0).length ?? 0;
@@ -573,7 +613,7 @@ export default function CodeArtsApiService() {
               <button
                 className="btn-ghost flex items-center gap-1 text-xs"
                 onClick={() => void savePool()}
-                disabled={savingPool}
+                disabled={savingPool || reserveResetSaving}
                 title="保存账号池"
               >
                 <Save size={13} className={savingPool ? 'animate-pulse' : ''} />
@@ -733,7 +773,11 @@ export default function CodeArtsApiService() {
                           </span>
                         )}
                         {/* 运行时健康徽标：禁用/积分耗尽/冷却原因/零积分/在途·就绪 */}
-                        <PoolHealthBadges s={poolItem} running={running} />
+                        <PoolHealthBadges
+                          s={poolItem}
+                          running={running}
+                          creditsFetchedAt={rfc3339ToUnixSecs(a.credits_fetched_at)}
+                        />
                       </div>
                     </label>
                   );
@@ -929,9 +973,13 @@ export default function CodeArtsApiService() {
                         {caReserveCredits !== null && (
                           <button
                             type="button"
-                            className="text-[11px] text-slate-400 hover:text-brand-500"
+                            className="text-[11px] text-slate-400 hover:text-brand-500 disabled:cursor-not-allowed disabled:opacity-50"
                             title="立即清除本池显式值，恢复跟随全局默认（无需点保存）"
+                            // 并发禁用（docker 批审查修复）：与 in-flight 保存/清除并发时
+                            // 旧显式值可覆盖刚落库的值；resetSaving 置位期间禁点
+                            disabled={reserveResetSaving || savingPool}
                             onClick={() => {
+                              setReserveResetSaving(true);
                               void (async () => {
                                 try {
                                   const g = await api.apiServer.poolReserveReset('codearts');
@@ -941,6 +989,8 @@ export default function CodeArtsApiService() {
                                   toast('success', `CodeArts 池保留积分已恢复跟随全局（当前全局 ${g}）`);
                                 } catch (err) {
                                   toast('error', `清除失败：${String(err)}`);
+                                } finally {
+                                  setReserveResetSaving(false);
                                 }
                               })();
                             }}

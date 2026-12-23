@@ -17,7 +17,7 @@
 //! 转发并释放账号并发槽（usage 记账取断连前已收到的上游 usage 事件，
 //! 不再为残缺流量保持消费上游到 EOF）。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -595,6 +595,57 @@ pub(crate) fn note_wb_error(
     }
 }
 
+// ==================== 401 风暴识别（issue #278 P2-5） ====================
+
+/// 401 刷新成功→短时间内再次 401 的抖动检测窗口（秒）：
+/// 刚换上的新 token 立刻又 401，基本排除「凭证过期」——多为上游会话吊销 /
+/// 风控（服务端仍认旧会话状态）。窗口内命中即推送账号状态告警
+const REAUTH_STORM_WINDOW_SECS: i64 = 120;
+
+/// 401 风暴识别共享时间表（uid → 最近一次「401 刷新成功」Unix 秒）。
+/// 模块级单例：note_refresh_ok 写入 / detect_401_storm 消费——审查修复（issue #278
+/// P2-5）：原实现两函数各自声明函数级 static，为两个独立 HashMap，检测侧永远读
+/// 不到写入侧时间戳，告警整体失效
+static REAUTH_REFRESH_OK: std::sync::OnceLock<Mutex<HashMap<String, i64>>> =
+    std::sync::OnceLock::new();
+
+fn reauth_map() -> &'static Mutex<HashMap<String, i64>> {
+    REAUTH_REFRESH_OK.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn note_refresh_ok(uid: &str) {
+    let mut guard = safe_lock(reauth_map());
+    guard.retain(|_, ts| now_ts() - *ts < REAUTH_STORM_WINDOW_SECS * 4);
+    guard.insert(uid.to_string(), now_ts());
+}
+
+/// 刷新成功后的再次 401 → 疑似会话吊销/风控，推送账号状态告警
+/// （复用 notify_account_state 的 per-account × per-event 24h 冷却防重，
+/// 同一风暴不刷屏）。检测通过后清除该 uid 的时间戳——一轮风暴只报一次；
+/// 下次「刷新成功→再 401」重新计窗
+fn detect_401_storm(state: &WbView, uid: &str, name: &str) {
+    let fresh_ts = {
+        let mut guard = safe_lock(reauth_map());
+        guard.remove(uid)
+    };
+    let Some(ts) = fresh_ts else { return };
+    if now_ts() - ts > REAUTH_STORM_WINDOW_SECS {
+        return; // 超窗：属正常凭证过期后的再次失效，不告警
+    }
+    let body = format!(
+        "账号「{}」刷新凭证后 {}s 内再次收到 401，疑似上游会话吊销/风控（重登无效时等待解除或申诉）",
+        name,
+        now_ts() - ts
+    );
+    crate::notify::notify_account_state(
+        &state.data_dir,
+        uid,
+        "reauth_storm_401",
+        "账号状态告警",
+        &body,
+    );
+}
+
 // ==================== 审核模板映射热更新（T2.1） ====================
 
 /// 每请求读取外置映射表（fs_utils::read_json_cached：mtime+size 线程安全缓存，
@@ -953,7 +1004,33 @@ pub fn classify_wb_error(code: i64, msg: &str) -> ErrKind {
 /// 被 classify_error 有意排除（Trae 4008=频率限流），WB 侧却是硬性配额耗尽 →
 /// 冷却维度分裂。先套 WB 特有判定（与流内 classify_wb_error 同源），未命中回落
 /// 通用分类器（401→SessionDead / 429→SoftRate / 404→NotFound 等状态码口径不变）。
+/// 识别 APISIX/openresty 边缘网关返回的 HTML 401（`401 Authorization Required`
+/// 页面，常伴随 `www-authenticate: invalid_token, error_description="Session has
+/// been revoked"`）。这类 401 是请求形态被上游风控拒绝，而非账号凭证失效——必须
+/// 与真实 token 失效区分，否则会被 classify 为 SessionDead 把健康账号永久禁用。
+/// 判定口径（审查收紧）：**HTML 文档特征与网关指纹必须同现**——单看
+/// `<html`/`authorization required` 会误伤 body 内含这些词的 JSON 401（真实
+/// token 失效被改判 SoftRate，丢失刷新自愈窗口）；单看网关指纹同样不够
+/// （JSON body 引用 "APISIX" 字样的概率不为零）。双特征 AND 才是安全的
+/// 保守判定：漏判（HTML 401 落 SessionDead）仅影响该次故障转移速度，
+/// 误判（JSON 401 落 SoftRate）却会掩盖真实凭证失效，后者代价更高。
+fn is_edge_html_401(status: u16, body: &str) -> bool {
+    if status != 401 {
+        return false;
+    }
+    let b = body.to_ascii_lowercase();
+    // HTML 文档特征（401 页面必然出现的标题/结构）
+    let html_doc = b.contains("<html") || b.contains("<!doctype html");
+    // 边缘网关指纹（APISIX/openresty 页脚或标题文案）
+    let gw_fp = b.contains("openresty") || b.contains("apisix");
+    html_doc && (gw_fp || b.contains("authorization required"))
+}
+
 fn classify_wb_http_error(status: u16, body: &str) -> ErrKind {
+    // 边缘网关 HTML 401 按可重试（SoftRate）处理，不判 SessionDead。
+    if is_edge_html_401(status, body) {
+        return ErrKind::SoftRate;
+    }
     // 4054 精确码：优先于短语判定（对齐 classify_wb_error 分支顺序）
     if super::retry::contains_code_value(body, "4054") {
         return ErrKind::SoftRate;
@@ -1379,7 +1456,8 @@ fn synth_choice(completion: &Value) -> (Value, Value) {
     (choice, message)
 }
 
-/// 上游 finish_reason → OpenAI 流式收尾帧语义（stop / tool_calls）
+/// 上游 finish_reason → OpenAI 流式收尾帧语义（stop / tool_calls / length /
+/// content_filter 透传）
 fn synth_finish_stream(choice: &Value, message: &Value) -> &'static str {
     let has_tool_calls = message
         .get("tool_calls")
@@ -1390,6 +1468,11 @@ fn synth_finish_stream(choice: &Value, message: &Value) -> &'static str {
     } else {
         match choice.get("finish_reason").and_then(|f| f.as_str()) {
             Some("tool_calls") | Some("function_call") => "tool_calls",
+            // issue #280 回提：截断/过滤语义透传，不再压缩成 stop——伪流式收尾
+            // 与非流式聚合出口同口径：length 触发客户端续写、content_filter
+            // 保留过滤语义（Anthropic 出口经 finish_to_stop 映射 max_tokens/refusal）
+            Some("length") => "length",
+            Some("content_filter") => "content_filter",
             _ => "stop",
         }
     }
@@ -1420,6 +1503,22 @@ fn synth_openai(
         return;
     }
     let (choice, message) = synth_choice(completion);
+    // T5.3/F-62 补漏（issue #285）：思考链帧必须先于正文下发。此前 synth_openai
+    // 只投影 content/tool_calls，聚合 completion（sse::aggregate 已提取 reasoning_content）
+    // 里的思考段被整段丢弃——伪流式开启时客户端只看到正文，表现为「深度思考不生效」。
+    // 切片粒度与正文一致（512 字符），顺序与真实流式（reasoning 先于 content/tool_calls）
+    // 及 Anthropic 侧 thinking block 投影口径一致
+    if let Some(t) = message
+        .get("reasoning_content")
+        .and_then(|c| c.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        for piece in chunk_chars(t) {
+            if !send_data(tx, &chunk(json!({ "reasoning_content": piece }), Value::Null)) {
+                return;
+            }
+        }
+    }
     let tool_calls = message
         .get("tool_calls")
         .and_then(|t| t.as_array())
@@ -1644,6 +1743,27 @@ fn synth_responses(
             "item": item,
         })) {
             return;
+        }
+        // 思考增量（512 切片多帧，审查 #285：与 message 文本增量口径一致；
+        // item 全文已随 added/done 下发，delta 补齐 Responses 规范的增量事件语义）
+        if item.get("type").and_then(|v| v.as_str()) == Some("reasoning") {
+            if let Some(text) = item
+                .pointer("/content/0/text")
+                .and_then(|t| t.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                for piece in chunk_chars(text) {
+                    if !send("response.reasoning_text.delta", &json!({
+                        "type": "response.reasoning_text.delta",
+                        "item_id": item.get("id").cloned().unwrap_or(json!("")),
+                        "output_index": i,
+                        "content_index": 0,
+                        "delta": piece,
+                    })) {
+                        return;
+                    }
+                }
+            }
         }
         // message 文本增量（512 切片多帧）
         if item.get("type").and_then(|v| v.as_str()) == Some("message") {
@@ -2593,12 +2713,16 @@ pub(crate) fn run_wb_stream(
                         }
                         RetryAction::SwitchKey => {
                             // T2.6：401 → 刷新一次凭证后同号重试（每账号每请求一次）
-                            if status == 401 && !refreshed.contains(&picked.uid) {
+                            // 边缘 HTML 401 不触发刷新（否则无谓轮换 RT），交由下方按可重试换号
+                            if status == 401 && !refreshed.contains(&picked.uid) && !is_edge_html_401(status, &resp_body) {
                                 refreshed.insert(picked.uid.clone());
                                 match wb_upstream::refresh_access_token_for(&state.data_dir, &picked.uid, Some(&creds.token), state.buddy_ai) {
                                     Ok(new_token) => {
                                         state.route_pool().update_jwt(&picked.uid, &new_token);
                                         creds.token = new_token;
+                                        // issue #278 P2-5：记录刷新成功时刻，供「短时间内再次
+                                        // 401」风暴识别（下方 refreshed 命中路径触发检测）
+                                        note_refresh_ok(&picked.uid);
                                         continue;
                                     }
                                     Err(e) => {
@@ -2624,6 +2748,11 @@ pub(crate) fn run_wb_stream(
                                         }
                                     }
                                 }
+                            }
+                            // issue #278 P2-5：刷新成功后的再次 401 → 风暴检测
+                            //（status 仍为 401 即「refreshed 命中」路径，含边缘 HTML 401）
+                            if status == 401 {
+                                detect_401_storm(&state, &picked.uid, &state.route_pool().name_of(&picked.uid));
                             }
                             let kind = classify_wb_http_error(status, &resp_body);
                             if kind != ErrKind::None {
@@ -3318,12 +3447,15 @@ pub(crate) fn wb_aggregate_core(
                             continue;
                         }
                         RetryAction::SwitchKey => {
-                            if status == 401 && !refreshed.contains(&picked.uid) {
+                            if status == 401 && !refreshed.contains(&picked.uid) && !is_edge_html_401(status, &resp_body) {
                                 refreshed.insert(picked.uid.clone());
                                 match wb_upstream::refresh_access_token_for(&state.data_dir, &picked.uid, Some(&creds.token), state.buddy_ai) {
                                     Ok(new_token) => {
                                         state.route_pool().update_jwt(&picked.uid, &new_token);
                                         creds.token = new_token;
+                                        // issue #278 P2-5：记录刷新成功时刻，供「短时间内
+                                        // 再次 401」风暴识别（下方 classify 前触发检测）
+                                        note_refresh_ok(&picked.uid);
                                         continue;
                                     }
                                     Err(e) => {
@@ -3344,6 +3476,11 @@ pub(crate) fn wb_aggregate_core(
                                         }
                                     }
                                 }
+                            }
+                            // issue #278 P2-5：刷新成功后的再次 401 → 风暴检测
+                            //（status 仍为 401 即「refreshed 命中」路径，含边缘 HTML 401）
+                            if status == 401 {
+                                detect_401_storm(&state, &picked.uid, &state.route_pool().name_of(&picked.uid));
                             }
                             let kind = classify_wb_http_error(status, &resp_body);
                             if kind != ErrKind::None {
@@ -3788,12 +3925,15 @@ pub async fn wb_tool_exec_chat(
                                 continue;
                             }
                             RetryAction::SwitchKey => {
-                                if status == 401 && !refreshed.contains(&picked.uid) {
+                                if status == 401 && !refreshed.contains(&picked.uid) && !is_edge_html_401(status, &resp_body) {
                                     refreshed.insert(picked.uid.clone());
                                     match wb_upstream::refresh_access_token_for(&state.data_dir, &picked.uid, Some(&creds.token), state.buddy_ai) {
                                         Ok(new_token) => {
                                             state.route_pool().update_jwt(&picked.uid, &new_token);
                                             creds.token = new_token;
+                                            // issue #278 P2-5：记录刷新成功时刻，供「短时间内
+                                            // 再次 401」风暴识别（下方 classify 前触发检测）
+                                            note_refresh_ok(&picked.uid);
                                             continue;
                                         }
                                         Err(e) => {
@@ -3823,6 +3963,11 @@ pub async fn wb_tool_exec_chat(
                                             }
                                         }
                                     }
+                                }
+                                // issue #278 P2-5：刷新成功后的再次 401 → 风暴检测
+                                //（status 仍为 401 即「refreshed 命中」路径，含边缘 HTML 401）
+                                if status == 401 {
+                                    detect_401_storm(&state, &picked.uid, &state.route_pool().name_of(&picked.uid));
                                 }
                                 let kind = classify_wb_http_error(status, &resp_body);
                                 if kind != ErrKind::None {
@@ -3977,6 +4122,23 @@ pub async fn wb_tool_exec_chat(
                     "output_index": i,
                     "item": item,
                 }));
+                // reasoning 思考增量（整段一次，审查 #285：与该循环 message
+                // 整段一次的口径一致；item 全文已随 added/done 下发）
+                if item.get("type").and_then(|v| v.as_str()) == Some("reasoning") {
+                    if let Some(text) = item
+                        .pointer("/content/0/text")
+                        .and_then(|t| t.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        send("response.reasoning_text.delta", &json!({
+                            "type": "response.reasoning_text.delta",
+                            "item_id": item.get("id").cloned().unwrap_or(json!("")),
+                            "output_index": i,
+                            "content_index": 0,
+                            "delta": text,
+                        }));
+                    }
+                }
                 // message 文本增量（整段一次下发，聚合投影无逐 token 流）
                 if item.get("type").and_then(|v| v.as_str()) == Some("message") {
                     if let Some(text) = item
@@ -4109,6 +4271,40 @@ fn write_back_acc_usage(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 边缘网关 HTML 401 按 SoftRate 可重试处理，不判 SessionDead（issue #278）；
+    /// 真实 token 失效的 JSON 401 仍走 SessionDead 刷新自愈；双特征 AND 收紧防误伤
+    #[test]
+    fn edge_html_401_not_session_dead() {
+        // APISIX 完整 401 HTML 页（含 www-authenticate invalid_token 语义）
+        let html = "<html><head><title>401 Authorization Required</title></head><body><center><h1>401 Authorization Required</h1></center><hr><center>openresty</center><p><em>Powered by APISIX</em></p></body></html>";
+        assert!(is_edge_html_401(401, html));
+        assert!(!is_edge_html_401(400, html));
+        assert!(!is_edge_html_401(401, r#"{"code":401,"message":"token expired"}"#));
+        // 审查收紧：HTML 文档特征是硬门槛——JSON body 孤立引用网关指纹/
+        // 关键词不得命中（否则真实 token 失效被改判 SoftRate 丢失刷新自愈窗口）
+        assert!(!is_edge_html_401(
+            401,
+            r#"{"code":401,"message":"Authorization required for this resource (APISIX)"}"#
+        ));
+        assert!(!is_edge_html_401(
+            401,
+            r#"{"code":401,"message":"upstream returned <html> error page"}"#
+        ));
+        // HTML + 标准「401 Authorization Required」标题 = 边缘拒绝页形态
+        // （openresty/nginx 默认页即此结构，无需显式网关页脚）→ 命中
+        assert!(is_edge_html_401(
+            401,
+            "<html><head><title>401 Authorization Required</title></head><body>nginx</body></html>"
+        ));
+        // 边缘 HTML 401（请求形态被风控拒绝）→ SoftRate，绝不禁用健康账号
+        assert!(matches!(classify_wb_http_error(401, html), ErrKind::SoftRate));
+        // 真实 app JSON 401（token 失效）仍为 SessionDead
+        assert!(matches!(
+            classify_wb_http_error(401, r#"{"code":401,"message":"token expired"}"#),
+            ErrKind::SessionDead
+        ));
+    }
 
     /// 池耗尽/取号失败 Responses 错误帧字段集：官方 SDK Response 模型对
     /// created_at/model/parallel_tool_calls 等有必读要求（审查 #2 先补 created_at
@@ -4252,6 +4448,124 @@ mod tests {
             "收口不得带 message_delta（stop_reason 无错误枚举，严格 SDK 拒验）：{f4}"
         );
         assert!(rx3.try_recv().is_err(), "Anthropic 臂应恰好两包");
+    }
+
+    // ==================== issue #285/#280 回提：伪流式思考链与截断语义回归 ====================
+
+    /// 伪流式帧收集辅助（issue #285 回归用）：跑 synth 闭包 → 收帧 → 解析 data JSON
+    fn collect_synth_frames(f: impl FnOnce(&SseTx)) -> Vec<Value> {
+        let (tx, mut rx) =
+            tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(256);
+        f(&tx);
+        drop(tx);
+        let mut datas = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            let text = String::from_utf8_lossy(&frame.unwrap()).to_string();
+            for line in text.lines() {
+                if let Some(d) = line.strip_prefix("data: ") {
+                    if let Ok(v) = serde_json::from_str::<Value>(d) {
+                        datas.push(v);
+                    }
+                }
+            }
+        }
+        datas
+    }
+
+    /// T5.3/F-62 回归（issue #285）：思考链（reasoning_content）必须先于正文切片下发，
+    /// 此前 synth_openai 只投影 content/tool_calls，聚合结果的 reasoning_content
+    /// 被整段丢弃，伪流式开关开启时客户端看不到任何思考过程
+    #[test]
+    fn synth_openai_emits_reasoning_before_content() {
+        let completion = json!({
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant",
+                                     "reasoning_content": "先想一步",
+                                     "content": "答案"}}],
+            "usage": null,
+        });
+        let datas = collect_synth_frames(|tx| {
+            synth_openai(tx, &completion, "cid3", "gpt-test");
+        });
+        let rc_pos = datas
+            .iter()
+            .position(|d| d["choices"][0]["delta"]["reasoning_content"] == json!("先想一步"))
+            .expect("必须有 reasoning_content 帧");
+        let content_pos = datas
+            .iter()
+            .position(|d| d["choices"][0]["delta"]["content"] == json!("答案"))
+            .expect("必须有 content 帧");
+        assert!(rc_pos < content_pos, "思考帧必须先于正文帧: {datas:?}");
+    }
+
+    /// T5.3/F-62 回归（issue #285）：reasoning + tool_calls 组合（深度思考模型驱动
+    /// 编码代理最常见的伪流式载荷），思考帧必须先于 tool_calls 帧下发——该顺序
+    /// 仅由分支位置保证，须测试锁定防止后续重构移动 reasoning 下发位置
+    #[test]
+    fn synth_openai_reasoning_precedes_tool_calls() {
+        let completion = json!({
+            "choices": [{"index": 0, "finish_reason": "tool_calls",
+                         "message": {"role": "assistant",
+                                     "reasoning_content": "先想再调工具",
+                                     "content": "",
+                                     "tool_calls": [{"index": 0, "id": "call_r", "type": "function",
+                                                     "function": {"name": "shell", "arguments": "{}"}}]}}],
+            "usage": null,
+        });
+        let datas = collect_synth_frames(|tx| {
+            synth_openai(tx, &completion, "cid4", "gpt-test");
+        });
+        let rc_pos = datas
+            .iter()
+            .position(|d| d["choices"][0]["delta"]["reasoning_content"] == json!("先想再调工具"))
+            .expect("必须有 reasoning_content 帧");
+        let tc_pos = datas
+            .iter()
+            .position(|d| d["choices"][0]["delta"]["tool_calls"].is_array())
+            .expect("必须有 tool_calls 帧");
+        assert!(rc_pos < tc_pos, "思考帧必须先于 tool_calls 帧: {datas:?}");
+    }
+
+    /// synth_finish_stream 四态映射：length / content_filter 透传不再压缩成 stop，
+    /// tool_calls / stop 保持既有映射；词表外非标值维持缺省 stop
+    #[test]
+    fn synth_finish_stream_passthrough_truncation_semantics() {
+        let plain_msg = json!({"role": "assistant", "content": "文"});
+        for (upstream, expect) in [
+            ("length", "length"),
+            ("content_filter", "content_filter"),
+            ("tool_calls", "tool_calls"),
+            ("stop", "stop"),
+        ] {
+            let choice = json!({"index": 0, "finish_reason": upstream});
+            assert_eq!(
+                synth_finish_stream(&choice, &plain_msg),
+                expect,
+                "finish_reason={upstream} 必须映射 {expect}"
+            );
+        }
+        let choice = json!({"index": 0, "finish_reason": "weird"});
+        assert_eq!(synth_finish_stream(&choice, &plain_msg), "stop", "词表外值维持缺省 stop");
+    }
+
+    /// 端到端：聚合结果 finish_reason="length"（安静 EOF 半截截断，wb_sse::aggregate
+    /// 新口径）经 synth_openai 伪流式投影，收尾帧必须携带 length 触发客户端续写，
+    /// 不得压缩成 stop
+    #[test]
+    fn synth_openai_passthrough_length_finish_reason() {
+        let completion = json!({
+            "choices": [{"index": 0, "finish_reason": "length",
+                         "message": {"role": "assistant", "content": "半截"}}],
+            "usage": null,
+        });
+        let frames = collect_synth_frames(|tx| {
+            synth_openai(tx, &completion, "cid6", "gpt-test");
+        });
+        let finish = frames
+            .iter()
+            .find(|d| d["choices"][0]["finish_reason"].is_string())
+            .expect("必须有收尾帧");
+        assert_eq!(finish["choices"][0]["finish_reason"], json!("length"));
     }
 
     #[test]

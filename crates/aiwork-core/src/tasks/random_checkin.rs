@@ -210,7 +210,9 @@ pub fn today_outcomes(st: &AppState, platform: &str) -> HashMap<String, TodaySta
                         TodayStatus {
                             status: r.get("status").and_then(Value::as_str).unwrap_or("").to_string(),
                             message: r.get("message").and_then(Value::as_str).unwrap_or("").to_string(),
-                            fail_kind: String::new(),
+                            // wb 行按 RefreshFail 类型落结构化归因（permanent_auth，
+                            // M16 回提配套）；buddy-ai 行无该字段 → 空串口径不变
+                            fail_kind: r.get("fail_kind").and_then(Value::as_str).unwrap_or("").to_string(),
                             // wb 行 time 恒 now_ts() 全格式；buddy-ai 行 time 仅
                             // "%H:%M:%S"（buddy_ai_checkin 落库口径）——按长度分流，
                             // 仅时刻拼当日 date 补全（行已按 date==today 过滤）
@@ -337,9 +339,16 @@ fn is_day_permanent_failure(platform: &str, r: &TodayStatus) -> bool {
         // qoder/codearts：permanent_auth（pat_rejected / expired_needs_relogin /
         // auth_dead / token 永久失效等，落库 fail_kind 可直接判定）
         PLAT_QODER | PLAT_CODEARTS => r.fail_kind == "permanent_auth",
-        // WorkBuddy：凭证级失效（对齐 wb-checkin 分支 failed_permanent 事件过滤
-        // 口径；buddy-ai 不设永久类——其全部失败走 Err 冷却重试，401 自愈可成功）
-        PLAT_WB => r.message.contains("需重新登录") || r.message.contains("无可用凭证"),
+        // WorkBuddy：显式结构化归因优先（签到行按 RefreshFail 类型落 fail_kind=
+        // permanent_auth，M16 回提配套——刷新接口 401/403 拒绝等凭证级失效）；
+        // fail_kind 缺失（90 天滚动历史旧行/旧版本数据）回退 message 子串口径：
+        // 仅凭证级失效（需重新登录/无可用凭证）终态，刷新瞬时失败文案无子串
+        // 可自愈重试（对齐 wb-checkin 调度分支 event_permanent 口径）
+        PLAT_WB => {
+            r.fail_kind == "permanent_auth"
+                || r.message.contains("需重新登录")
+                || r.message.contains("无可用凭证")
+        }
         // trae 结果表无 message 无法分类（由随机模式失败重试节流兜底，见
         // failed_recently）；其余不设永久类
         _ => false,
@@ -389,13 +398,25 @@ pub fn cli_random_plan(
 }
 
 /// 无到期账号时任务分支返回的 skipped 载荷：
-/// - 仍有未到期账号 → `skipped_pending_random`（tick 不 mark_run、静默，下一 tick 继续）；
-/// - 全部账号终态 → `skipped_all_done`（tick mark_run 关闭当日，防止后续空转 tick）
-pub fn skip_payload(label: &str, plan: &DuePlan) -> Value {
+/// - 当日内冷却可到期（含 PlanLimit 取早后落当日的形态）或未到随机时刻 →
+///   `skipped_pending_random`（tick 不 mark_run、静默，下一 tick 继续）；
+/// - 全部账号终态 → `skipped_all_done`（tick mark_run 关闭当日，防止后续空转 tick）。
+/// 文案三分段归因（移植 main a64f0157..origin/main 批审查修复）：pending 统一计数里
+///「当日可到期 PlanLimit 待补打」与「未到随机时刻」此前共用「未到随机时刻」文案，
+/// 运维看日志会把它误归因为随机调度时序，实际是冷却到期后的正常补签窗口
+pub fn skip_payload(label: &str, plan: &DuePlan, pending_cooldown: usize) -> Value {
     if plan.pending > 0 {
+        let extra = if pending_cooldown > 0 {
+            format!(
+                "（其中 {} 个为当日冷却到期待补打，非随机时刻未到）",
+                pending_cooldown
+            )
+        } else {
+            String::new()
+        };
         serde_json::json!({
             "ok": true,
-            "skipped": format!("{label}随机签到：{} 个账号已处理，{} 个未到随机时刻", plan.settled, plan.pending),
+            "skipped": format!("{label}随机签到：{} 个账号已处理，{} 个未到随机时刻{}", plan.settled, plan.pending, extra),
             "skipped_pending_random": true,
         })
     } else {
@@ -422,6 +443,9 @@ pub struct DuePlan {
     pub settled: usize,
     /// 其中因风控类失败被当日忽略的账号数
     pub risk_skipped: usize,
+    /// 其中「当日冷却可到期（稍后补签）」的账号数（随机模式）：与「未到随机时刻」
+    /// 分列供 skip_payload 文案三分段归因（移植 main a64f0157..origin/main 批审查修复）
+    pub pending_cooldown: usize,
 }
 
 /// 冷却判定（纯函数便于单测）：`Some(true)` = 当日终态（冷却终点越过当日，
@@ -521,30 +545,36 @@ pub fn filter_due(
         .map(|t| t.timestamp())
         .unwrap_or(i64::MAX);
     // 当日尝试上限计数读取（移植 main a64f0157 审查问题2）：日期键不匹配 = 次日
-    // 首次读取，惰性重置（无独立定时任务）；读取失败按空表处理（宁放行勿误杀合法
-    // 签到，fail-open——上限判定是防滥用护栏而非安全闸），但必须落日志留痕（审查
-    // 纪律④）：计数表持续读失败时上限护栏整体失效且无痕迹即护栏静默失效形态。
-    // None（首次无键）是正常态不算降级，仅 Err（读库失败/行损坏）告警
+    // 首次读取，惰性重置（无独立定时任务）。三态口径（移植 main a64f0157..origin/main
+    // 批审查修复，对齐冷却表降级告警）：读库失败 = 上限护栏放宽，落告警放行
+    //（fail-open 保持——护栏非安全闸，勿误杀合法签到）；存量行损坏 = 写侧翻牌重建
+    // 自愈可修复，落提示放行；None = 首日正常静默。原宽松读把三者折叠成空表且无
+    // 任何痕迹，护栏失效不可观测。app_log_once：随机模式逐 tick 调用，持续故障按
+    // 消息去重防刷屏
     let today = crate::checkin_results::today_key();
     let attempt_doc: Value = match crate::store::db(&st.data_dir)
         .kv_get_raw_checked(KV_RANDOM_ATTEMPT_KEY)
     {
+        Ok(Some(raw)) => match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                // app_log_once：同读失败分支口径，持续损坏逐 tick 去重防刷屏
+                fs_utils::app_log_once(
+                    &st.data_dir,
+                    &format!("[随机签到] 提示: 当日尝试计数存量行损坏（{e}），将由写侧翻牌重建自愈，本轮上限护栏按空表放行"),
+                );
+                Value::Null
+            }
+        },
+        Ok(None) => Value::Null,
         Err(e) => {
-            fs_utils::app_log(
+            // app_log_once：随机模式逐 tick 调用，持续读失败按消息去重防刷屏
+            fs_utils::app_log_once(
                 &st.data_dir,
-                &format!("[随机签到] 告警: 当日尝试计数读取失败（上限护栏放宽，按空表放行，下次命中重试）: {e}"),
+                &format!("[随机签到] 告警: 当日尝试计数读取失败（{e}），上限护栏放宽放行"),
             );
             Value::Null
         }
-        Ok(None) => Value::Null,
-        Ok(Some(raw)) => serde_json::from_str(&raw).unwrap_or_else(|e| {
-            // 行损坏：与读失败同向 fail-open 放行，留痕（不整键覆写，写侧翻牌自愈）
-            fs_utils::app_log(
-                &st.data_dir,
-                &format!("[随机签到] 告警: 当日尝试计数存量行损坏（按空表放行，写侧翻牌重建自愈）: {e}"),
-            );
-            Value::Null
-        }),
     };
     let attempt_fresh_day =
         attempt_doc.get("date").and_then(Value::as_str) == Some(today.as_str());
@@ -568,7 +598,10 @@ pub fn filter_due(
                     continue;
                 }
                 Some(false) if random_mode => {
+                    // 当日内冷却（含 PlanLimit 取早后落在当日的形态）：静默等待，
+                    // 冷却到期后由后续 tick 自然补签——不 mark_run、不烧尝试额度
                     plan.pending += 1;
+                    plan.pending_cooldown += 1;
                     continue;
                 }
                 _ => {}
@@ -656,6 +689,11 @@ pub fn filter_due(
             let counts = obj
                 .entry("counts".to_string())
                 .or_insert_with(|| serde_json::json!({}));
+            // counts 非对象（手工改坏/旧版本写坏）重建空表：原 if-let 静默跳过会让
+            // 尝试上限护栏每账号恒从 0 起计且无痕（与读侧折空口径一致）
+            if !counts.is_object() {
+                *counts = serde_json::json!({});
+            }
             if let Some(m) = counts.as_object_mut() {
                 for (key, n, ts) in &attempt_bumps {
                     m.insert(key.clone(), serde_json::json!({ "n": n, "ts": ts }));
@@ -880,6 +918,27 @@ mod tests {
         assert!(!is_day_permanent_failure(PLAT_QODER, &TodayStatus {
             status: "success".into(), message: String::new(), fail_kind: "permanent_auth".into(), updated_at: String::new(),
         }));
+    }
+
+    /// WB 结构化归因优先（M16 回提配套回归）：签到行按 RefreshFail 类型落
+    /// fail_kind=permanent_auth 判永久；刷新瞬时失败（无 fail_kind、M16 瞬时
+    /// 文案无子串）非终态、当日保留重试窗口——不再依赖 message 子串反推
+    #[test]
+    fn wb_permanent_auth_fail_kind_wins_over_message() {
+        let s = |msg: &str, fk: &str| TodayStatus {
+            status: "fail".into(),
+            message: msg.into(),
+            fail_kind: fk.into(),
+            updated_at: String::new(),
+        };
+        // 刷新接口明确 401/403 拒绝（凭证级失效）：fail_kind=permanent_auth 终态，
+        // 即使文案不含「需重新登录」子串也判永久
+        assert!(is_settled(PLAT_WB, &s("刷新失败（HTTP 401）：invalid_grant", "permanent_auth")));
+        // 刷新瞬时失败（网络/5xx）：无 fail_kind、M16 瞬时文案无子串 → 可重试
+        assert!(!is_settled(PLAT_WB, &s("刷新暂时失败（网络/响应异常或他方进程刷新中），稍后自动重试", "")));
+        // 旧行（无 fail_kind）回退子串口径：既有 permanent 文案用例不回归
+        assert!(is_settled(PLAT_WB, &s("登录态失效且刷新失败，需重新登录", "")));
+        assert!(!is_settled(PLAT_WB, &s("网络不可达: head 失败", "")));
     }
 
     /// 失败重试节流（审查修复）：30 分钟窗口内失败暂缓、窗口外/缺失/解析失败不节流

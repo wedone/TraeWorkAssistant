@@ -387,13 +387,27 @@ fn inject_trae_outbound(
 /// 模型级冷却快速失败（T2.7/F-34：优先级高于 Key 级）。
 /// 审查 #21：剩余秒数按调用方档位视图取——此前固定走 CN wb 档便捷包装，
 /// buddy-ai 模型冷却时（独立冷却表有值）客户端拿到 "retry after 0s"
+/// issue #289：429 附带标准 `Retry-After` 头——秒数此前只在 message 里，
+/// 标准 HTTP 客户端/Agent CLI 不解析响应体，1 秒级重试风暴打爆预检
+///（#289 日志实证：0ms 429 每秒多条）；带头后标准客户端按剩余秒数退避。
 fn model_cooling_response(view: &wb_route::WbView, model: &str, proto: Protocol) -> Response {
     let rem = wb_route::model_cooling_remaining(view, model).unwrap_or(0);
     let msg = format!("model {} cooling down, retry after {}s", model, rem);
-    match proto {
+    let resp = match proto {
         Protocol::Anthropic => anthropic_error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", &msg),
         _ => openai_error(StatusCode::TOO_MANY_REQUESTS, "model_cooldown", &msg),
+    };
+    attach_retry_after(resp, rem.max(0) as u64)
+}
+
+/// issue #289：为 429 类响应附加 `Retry-After` 头（秒）。头部构造失败忽略
+///（HeaderValue 解析仅在非法值失败，秒级数值恒合法）。
+fn attach_retry_after(mut resp: Response, secs: u64) -> Response {
+    if let Ok(v) = axum::http::HeaderValue::from_str(&secs.to_string()) {
+        resp.headers_mut()
+            .insert(axum::http::header::RETRY_AFTER, v);
     }
+    resp
 }
 
 /// 调度错误矩阵 → 按客户端协议格式化响应（§4.3/§4.5；统一调度分流点专用）。
@@ -409,34 +423,51 @@ pub(crate) fn dispatch_error_response(
     key_str: &str,
     duration_ms: u64,
 ) -> Response {
+    // issue #289：ModelCooling 429 附带标准 `Retry-After` 头（秒）——秒数此前
+    // 只在 message 里，标准客户端不解析响应体导致 1 秒级重试风暴（#289 实证）；
+    // rem 在下方 match 消耗 err 前提取。PoolCooling（CodeArts 池级冷却）同为
+    // "retry after Ns" 形态的 429，同类同治（审查修复）
+    let model_cooling_rem = match &err {
+        // docker 变体字段顺序 = (TargetPool, i64, …)（池在前，与 main 相反）
+        DispatchError::ModelCooling(pool, rem) => {
+            let _ = pool;
+            Some((*rem).max(0) as u64)
+        }
+        DispatchError::ModelCoolingWithCause(pool, rem, _) => {
+            let _ = pool;
+            Some((*rem).max(0) as u64)
+        }
+        DispatchError::PoolCooling(_, secs) => Some((*secs).max(0) as u64),
+        _ => None,
+    };
     // 单次 match：错误 → (状态码, 池标识, 消息, OpenAI 侧错误码, Anthropic 侧错误码)
     let (status, pool_str, msg, oa_code, anthro_code): (StatusCode, &str, String, &'static str, &'static str) =
         match err {
             DispatchError::WbDisabled => (
                 StatusCode::BAD_REQUEST,
                 "buddy",
-                "该模型属 WorkBuddy 上游，但 WB 上游未启用（api_pool.json wb_enabled）".to_string(),
+                "该模型属 WorkBuddy 上游，但 WB 上游未启用（api_pool.json wb_enabled）：请在「Buddy · 资源调度」页「资源开关与调度参数」中勾选「启用 WB 上游」并保存".to_string(),
                 "wb_upstream_disabled",
                 "invalid_request_error",
             ),
             DispatchError::QoderDisabled => (
                 StatusCode::BAD_REQUEST,
                 "qoder",
-                "该模型属 Qoder 上游，但 Qoder 上游未启用（api_pool.json qoder_enabled）".to_string(),
+                "该模型属 Qoder 上游，但 Qoder 上游未启用（api_pool.json qoder_enabled）：请在「Qoder · 资源调度」页「资源开关与调度参数」中勾选「启用 Qoder 上游」并保存".to_string(),
                 "qoder_upstream_disabled",
                 "invalid_request_error",
             ),
             DispatchError::CodeArtsDisabled => (
                 StatusCode::BAD_REQUEST,
                 "codearts",
-                "该模型属 CodeArts 上游，但 CodeArts 上游未启用（api_pool.json codearts_enabled）".to_string(),
+                "该模型属 CodeArts 上游，但 CodeArts 上游未启用（api_pool.json codearts_enabled）：请在「CodeArts · 资源调度」页「资源开关与调度参数」中勾选「启用 CodeArts 上游」并保存".to_string(),
                 "codearts_upstream_disabled",
                 "invalid_request_error",
             ),
             DispatchError::TraeDisabled => (
                 StatusCode::BAD_REQUEST,
                 "trae",
-                "该模型属 Trae 上游，但 Trae 资源池已停用（api_pool.json trae_enabled）".to_string(),
+                "该模型属 Trae 上游，但 Trae 资源池已停用（api_pool.json trae_enabled）：请在「Trae · 资源调度」页「资源开关与调度参数」中重新启用 Trae 上游并保存".to_string(),
                 "trae_pool_disabled",
                 "invalid_request_error",
             ),
@@ -454,6 +485,33 @@ pub(crate) fn dispatch_error_response(
                 "model_cooldown",
                 "rate_limit_error",
             ),
+            // issue #289：带归因变体（Qoder 池）——文案追加最近一次探测的成因/
+            // 摘要/时刻，区分「上游排队/限流」「上游 5xx」「首字超时」与工具故障；
+            // issue #158 P0-1 的「无跨池回退 + per_model 配置指引」必须保留（审查
+            // 发现：初版实现只在归因里打转，丢了自助指引，单源用户不知道怎么切池）
+            DispatchError::ModelCoolingWithCause(pool, rem, cause) => {
+                let cause_note = cause
+                    .as_ref()
+                    .map(|(kind, detail, at)| {
+                        let kind_cn = match kind.as_str() {
+                            "queued" => "上游排队/限流（模型级现象，换账号无效）",
+                            "server" => "上游服务异常",
+                            "timeout" => "上游首字超时",
+                            _ => "上游异常",
+                        };
+                        format!("最近探测 {at}：{kind_cn}，{detail}；")
+                    })
+                    .unwrap_or_else(|| "上游模型级故障冷却中；".to_string());
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    pool.as_str(),
+                    format!(
+                        "model {model} cooling down, retry after {rem}s（{cause_note}冷却到期后自动放行探测，上游恢复即自动解除；当前无跨池回退可用：该模型仅此上游或无后续可用源，如需自动切池，可在 API 服务页「资源总览」的 per_model 模型绑定池中为该模型配置备用上游池）"
+                    ),
+                    "model_cooldown",
+                    "rate_limit_error",
+                )
+            }
             DispatchError::PoolCooling(pool, secs) => (
                 StatusCode::TOO_MANY_REQUESTS,
                 pool.as_str(),
@@ -489,9 +547,15 @@ pub(crate) fn dispatch_error_response(
         pool_str, "POST", proto.log_path(), model, stream, status.as_u16(), "-",
         duration_ms, &key_name, "", Some(&msg),
     );
-    match proto {
+    // issue #289：ModelCooling 429 附带标准 `Retry-After` 头（秒）；rem 已在
+    // 函数头提取（err 被 match 消耗前）
+    let resp = match proto {
         Protocol::Anthropic => anthropic_error(status, anthro_code, &msg),
         _ => openai_error(status, oa_code, &msg),
+    };
+    match model_cooling_rem {
+        Some(secs) => attach_retry_after(resp, secs),
+        None => resp,
     }
 }
 
@@ -671,15 +735,37 @@ pub(crate) fn no_healthy_detail_with_model(
     // 只见 "no healthy account"，无从分辨「登录失效（可重登自愈）」与「上游风控
     // 限制（重登无效，重试只会放大风控）」——按 diagnose 真实禁用类别显式分流。
     // 注意：此处依赖 pool::diagnose 的 disabled(Forbidden) reason 口径（两处同源，
-    // diagnose 由 note_error_until 写入 kind.as_str()）
-    let restricted_cnt = pool_ref
-        .diagnose()
-        .iter()
-        .filter(|d| d.reason == "disabled(Forbidden)")
-        .count();
+    // diagnose 由 note_error_until 写入 kind.as_str()）。
+    // 审查修复（issue #278）：一次 diagnose 快照同时统计 Forbidden 与
+    // SessionDead/refresh_token_invalid——两次独立调用会在两次加锁间状态漂移，
+    // 且 forbidden/session_dead 计数可能互相不一致（禁用条目迁移类别时漏计）
+    let (restricted_cnt, session_dead_cnt) = {
+        let diags = pool_ref.diagnose();
+        let mut forb = 0usize;
+        let mut dead = 0usize;
+        for d in &diags {
+            match d.reason.as_str() {
+                "disabled(Forbidden)" => forb += 1,
+                "disabled(SessionDead)" | "disabled(refresh_token_invalid)" => dead += 1,
+                _ => {}
+            }
+        }
+        (forb, dead)
+    };
     let restricted_note = if restricted_cnt > 0 {
         format!(
             " upstream_restricted={restricted_cnt} (account restricted by upstream risk control; re-login won't help — wait for the restriction to lift or appeal, avoid retry storms)"
+        )
+    } else {
+        String::new()
+    };
+    // issue #278 P1-4：登录失效（SessionDead）归因分流——此前只统计 Forbidden，
+    // 会话失效被禁用的账号对客户端完全隐形（单账号池 401→503 只见
+    // "no healthy account"），无从得知「重新登录即可自愈」；与 restricted_note
+    // 同风格拼接，口径依赖 diagnose 的 disabled(SessionDead) reason（两处同源）
+    let session_dead_note = if session_dead_cnt > 0 {
+        format!(
+            " session_dead={session_dead_cnt} (re-login required — session expired or token refresh failed; re-login in the app to recover)"
         )
     } else {
         String::new()
@@ -689,9 +775,9 @@ pub(crate) fn no_healthy_detail_with_model(
     // 直接给出修复入口
     let empty_pool_note: &str = if healthy_total == 0 && pool_ref.count() == 0 {
         match pool {
-            TargetPool::Trae => " hint=Trae 池内 0 账号：请在「资源池管理」的 Trae 池设置中勾选账号入池（若账号总数>池内账号数，也可能被标签筛选拦截）",
-            TargetPool::Buddy => " hint=Buddy 池内 0 账号：请在「资源池管理」的 WB 上游池设置中勾选账号入池",
-            TargetPool::BuddyAi => " hint=Buddy 国际池内 0 账号：请在「资源池管理」的国际版池设置中勾选账号入池",
+            TargetPool::Trae => " hint=Trae 池内 0 账号：请在「Trae · 资源调度」页的 Trae 池设置中勾选账号入池（若账号总数>池内账号数，也可能被标签筛选拦截）",
+            TargetPool::Buddy => " hint=Buddy 池内 0 账号：请在「Buddy · 资源调度」页的 WB 上游池设置中勾选账号入池",
+            TargetPool::BuddyAi => " hint=Buddy 国际池内 0 账号：请在「BuddyAI · 资源调度」页的国际版池设置中勾选账号入池",
             TargetPool::Qoder => " hint=Qoder 池内 0 账号：请检查 Qoder 池的分组/标签筛选与账号入池设置",
             TargetPool::CodeArts => " hint=CodeArts 池内 0 账号：请在「CodeArts 账号管理」录入 AK/SK 凭证并开启上游开关",
             // Custom 池在上方 pool_ref 匹配处已 early-return，此分支不可达；
@@ -724,13 +810,13 @@ pub(crate) fn no_healthy_detail_with_model(
     let reserve_blocked = pool_ref.credit_blocked_stats_in(key_allowed.as_ref());
     let reserve_note = if reserve_blocked > 0 && healthy_total == 0 {
         format!(
-            " credit_reserve_blocked={reserve_blocked} (accounts healthy but at/below the credit-reserve threshold — lower 账号保持剩余积分 in 调度策略 or top up account credits)"
+            " credit_reserve_blocked={reserve_blocked} (accounts healthy but at/below the credit-reserve threshold — lower 保留积分 in 调度策略中心 or top up account credits)"
         )
     } else {
         String::new()
     };
     let base = format!(
-        "no healthy account available (pool={} healthy={healthy_total}){hard_note}{restricted_note}{reserve_note}{empty_pool_note}{skip_note}",
+        "no healthy account available (pool={} healthy={healthy_total}){hard_note}{restricted_note}{session_dead_note}{reserve_note}{empty_pool_note}{skip_note}",
         pool.as_str(),
     );
     // 单锁快照：一次取（展示名, 约束），替代 constraints_for + key_name_for 双加锁；
@@ -1699,7 +1785,7 @@ pub async fn responses_api(
         return openai_error(
             StatusCode::BAD_REQUEST,
             "wb_upstream_disabled",
-            "WB 上游未启用（api_pool.json wb_enabled）",
+            "该模型属 WorkBuddy 上游，但 WB 上游未启用（api_pool.json wb_enabled）：请在「Buddy · 资源调度」页「资源开关与调度参数」中勾选「启用 WB 上游」并保存",
         );
     }
     {

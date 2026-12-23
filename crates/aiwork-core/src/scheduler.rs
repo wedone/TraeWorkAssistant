@@ -884,15 +884,10 @@ pub fn scheduler_config_set(st: &AppState, cfg: Value) -> Result<Value, String> 
 /// 失败事件永久性判定（审查收尾）：结构化 `permanent` 字段为权威来源（显式
 /// false 同样生效——文案命中不得翻案；wb_checkin 凭证类失败事件自 1.4.13 起携带），
 /// 字段缺省时退化文案匹配兼容旧事件——判定不再依赖「需重新登录」/「无可用凭证」
-/// 中文措辞稳定
+/// 中文措辞稳定。实现委托 wb_checkin::event_permanent（5ab953b4 单源：wb 事件
+/// 产出与调度判定共用同一判定函数，防止两处口径漂移）
 fn is_permanent_failure(e: &Value) -> bool {
-    match e.get("permanent") {
-        Some(Value::Bool(b)) => *b,
-        _ => {
-            let m = e.get("message").and_then(Value::as_str).unwrap_or("");
-            m.contains("需重新登录") || m.contains("无可用凭证")
-        }
-    }
+    super::tasks::wb_checkin::event_permanent(e)
 }
 
 /// 成长轮失败统计（run_task wb-growth 重试口径）：返回 (失败账号数, 其中永久性失败数)。
@@ -1042,7 +1037,7 @@ pub(crate) fn run_task(key: &str, st: &AppState) -> Result<Value, String> {
                         true,
                     );
                     if plan.due.is_empty() {
-                        return Ok(crate::tasks::random_checkin::skip_payload("Trae", &plan));
+                        return Ok(crate::tasks::random_checkin::skip_payload("Trae", &plan, plan.pending_cooldown));
                     }
                     random_pending = plan.pending;
                     // 审查修复（M）：混合形态（部分账号 user_id 为空）下空 uid 账号被
@@ -1195,7 +1190,7 @@ pub(crate) fn run_task(key: &str, st: &AppState) -> Result<Value, String> {
                         true,
                     );
                     if plan.due.is_empty() {
-                        return Ok(crate::tasks::random_checkin::skip_payload("WorkBuddy", &plan));
+                        return Ok(crate::tasks::random_checkin::skip_payload("WorkBuddy", &plan, plan.pending_cooldown));
                     }
                     random_pending = plan.pending;
                     opts.uids = plan.due;
@@ -1402,7 +1397,7 @@ pub(crate) fn run_task(key: &str, st: &AppState) -> Result<Value, String> {
                         true,
                     );
                     if plan.due.is_empty() {
-                        return Ok(crate::tasks::random_checkin::skip_payload("Buddy 国际版", &plan));
+                        return Ok(crate::tasks::random_checkin::skip_payload("Buddy 国际版", &plan, plan.pending_cooldown));
                     }
                     random_pending = plan.pending;
                     uids_filter = Some(plan.due);
@@ -1549,7 +1544,7 @@ pub(crate) fn run_task(key: &str, st: &AppState) -> Result<Value, String> {
                         true,
                     );
                     if plan.due.is_empty() {
-                        return Ok(crate::tasks::random_checkin::skip_payload("Qoder", &plan));
+                        return Ok(crate::tasks::random_checkin::skip_payload("Qoder", &plan, plan.pending_cooldown));
                     }
                     random_pending = plan.pending;
                     uids_filter = plan.due;
@@ -1635,7 +1630,7 @@ pub(crate) fn run_task(key: &str, st: &AppState) -> Result<Value, String> {
                         true,
                     );
                     if plan.due.is_empty() {
-                        return Ok(crate::tasks::random_checkin::skip_payload("CodeArts", &plan));
+                        return Ok(crate::tasks::random_checkin::skip_payload("CodeArts", &plan, plan.pending_cooldown));
                     }
                     random_pending = plan.pending;
                     opts.user_ids = Some(plan.due);
