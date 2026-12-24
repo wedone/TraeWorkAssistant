@@ -419,7 +419,7 @@ fn oauth_flow(
         "expires_at_ms": exp_s.map(|s| s * 1000),
     });
     // 重扫码合并写回（BuddyAi sink）：upsert 是整行 REPLACE，从零构造会抹掉
-    // last_daily_chat（当日打卡幂等失效→重复跑六步链）/uid/domain 等既有键——
+    // last_daily_chat（当日签到幂等失效→重复跑六步链）/uid/domain 等既有键——
     // 与导入路径 BL-2 同类缺陷。新键优先，旧键缺省补齐；新码未回发 rt 时保留旧 rt
     if matches!(sink, PoolSink::BuddyAi) {
         // 审查修复（M14）：凭证读-合并-写全程持每账号刷新锁（对齐导入路径
@@ -475,7 +475,7 @@ fn oauth_flow(
 
     // issue #220 P2：扫码重登自动补签——重登多因 token 失效/上游限制，当日签到
     // 大概率失败或未跑；开关开启且当日未成功时后台补跑（轮次锁幂等互斥，撞锁/
-    // 关闭/已成功均静默跳过）。CN=单号补签；Intl=整轮打卡（已完成账号靠
+    // 关闭/已成功均静默跳过）。CN=单号补签；Intl=整轮签到（已完成账号靠
     // last_daily_chat 本地幂等早返回，秒级空过）
     if matches!(sink, PoolSink::BuddyAi) {
         super::buddy_ai::spawn_oauth_checkin_catchup_buddy_ai(state, &target_id);

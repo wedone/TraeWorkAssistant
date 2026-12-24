@@ -383,7 +383,7 @@ impl AppState {
         if s.doubao_quota_url.clone().unwrap_or_default().trim().is_empty() {
             s.doubao_quota_url = Some(crate::models::default_doubao_quota_url());
         }
-        // buddy-ai 打卡时刻零值回填（Settings::default 路径 String=""；默认 09:20）
+        // buddy-ai 签到时刻零值回填（Settings::default 路径 String=""；默认 09:20）
         if s.buddy_ai_checkin_hhmm.trim().is_empty() {
             s.buddy_ai_checkin_hhmm = "09:20".into();
         }

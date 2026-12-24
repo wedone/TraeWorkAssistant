@@ -646,6 +646,129 @@ fn detect_401_storm(state: &WbView, uid: &str, name: &str) {
     );
 }
 
+// ==================== 连续 401 升级判定（issue #298 P2） ====================
+
+/// 连续 401 升级阈值：同一账号连续 N 次 401（边缘 HTML 与 JSON 形态都算）且
+/// 同池存在新近成功样本 → 判定该账号凭证已死，置位 needs_relogin。请求路径的
+/// SoftRate 重试语义不变（保守判定保留，防 WAF 全池拦截误杀），这里只加
+/// 「升级置位」第二道判定——配合同池交叉验证把误杀面压到近零
+const WB_401_STREAK_MARK_THRESHOLD: u32 = 3;
+/// 连续 401 计数窗口（秒）：窗口过期从头计（跨天的孤立 401 不累计）
+const WB_401_STREAK_WINDOW_SECS: i64 = 6 * 3600;
+/// 同池成功样本回看窗口（秒）：窗口内池内其他账号有 2xx → 上游可达、WAF 未
+/// 全池拦截，该账号连续 401 大概率是凭证死亡而非请求形态被拒（WAF 拒绝通常
+/// 作用于同出口的全部账号，全池 401 时无成功样本 → 不置位）
+const WB_401_PEER_OK_WINDOW_SECS: i64 = 3600;
+
+/// uid → (连续 401 计数, 最近一次 401 Unix 秒)
+static WB_401_STREAK: std::sync::OnceLock<Mutex<HashMap<String, (u32, i64)>>> =
+    std::sync::OnceLock::new();
+/// uid → 最近一次 2xx Unix 秒（成功样本表，含本账号；判定时排除本账号）
+static WB_OK_TS: std::sync::OnceLock<Mutex<HashMap<String, i64>>> =
+    std::sync::OnceLock::new();
+
+fn wb_401_streak_map() -> &'static Mutex<HashMap<String, (u32, i64)>> {
+    WB_401_STREAK.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn wb_ok_ts_map() -> &'static Mutex<HashMap<String, i64>> {
+    WB_OK_TS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 家族键前缀（§4.2 分池隔离，对齐 sticky 存储命名空间约定）：buddy-ai（国际版）
+/// 与 CN 档共用三入口与静态表，但上游域名不同——国际档成功样本不能作为 CN 账号
+/// 交叉判定的可达性证据（反之亦然），探活表（wb_common::note_wb_401）与置位
+/// 回调（wb_accounts 表）也仅 CN 侧存在。buddy-ai 档键一律加 "g:" 前缀隔离
+fn streak_key(buddy_ai: bool, uid: &str) -> String {
+    if buddy_ai {
+        format!("g:{uid}")
+    } else {
+        uid.to_string()
+    }
+}
+
+/// 升级判定（纯函数便于单测）：计数达标 且 存在他人新近成功样本
+fn wb_401_streak_should_mark(streak: u32, has_fresh_peer_ok: bool) -> bool {
+    streak >= WB_401_STREAK_MARK_THRESHOLD && has_fresh_peer_ok
+}
+
+/// 同档成功样本过滤口径（纯函数便于单测）：只认本档键空间（CN 裸键 / Intl
+/// "g:" 前缀键）——国际档成功不能充当 CN 账号 401 升级的可达性证据（上游
+/// 域名不同，反向同理），否则混合池下交叉判定被跨档污染、误杀面复活。
+/// 注意 CN 侧不能写 starts_with("")（恒真），必须显式排除 "g:" 前缀
+fn wb_401_peer_ok_of_same_region(buddy_ai: bool, key: &str, u: &str, fresh: bool) -> bool {
+    let same_region = if buddy_ai { u.starts_with("g:") } else { !u.starts_with("g:") };
+    u != key && same_region && fresh
+}
+
+/// 2xx 成功样本：记成功时刻 + 清本账号连续 401 计数（自愈即复位）
+pub(crate) fn note_wb_chat_success(buddy_ai: bool, uid: &str) {
+    let key = streak_key(buddy_ai, uid);
+    {
+        let mut guard = safe_lock(wb_401_streak_map());
+        guard.remove(&key);
+    }
+    // 审查修复（2026-12-24）：CN 档 2xx 自愈（含网关 401 刷新+重试成功路径）必须
+    // 同步清除 wb_common::RECENT_WB_401 探活表（写入点 note_wb_chat_401 CN 侧
+    // note_wb_401）——残留会让 ensure_fresh/workbuddy_refresh_token 的「凭证可疑
+    // → 强制探活」快路径在最长 6h 窗口内绕过 fresh 惰性门。键空间一致：本处 uid
+    // 与 wb_common 侧 acct_id 同为 wb_accounts.id（note_wb_chat_401 → note_wb_401
+    // 同一 uid 直传）。intl 档本就不写 CN 探活表，保持现状不清理
+    if !buddy_ai {
+        crate::tasks::wb_common::clear_wb_401(uid);
+    }
+    let mut guard = safe_lock(wb_ok_ts_map());
+    guard.retain(|_, ts| now_ts() - *ts < WB_401_PEER_OK_WINDOW_SECS * 4);
+    guard.insert(key, now_ts());
+}
+
+/// chat 链路观测到该账号 401：连续计数 +1（窗口过期重计）；达阈值且同档池内有
+/// 新近成功样本 → 经注入回调置位 needs_relogin（回调未注入 = 单测/降级构造，
+/// 只计数不置位）。命中即清计数。CN 档同时记近期 401（P3 探活旁路共享基座）；
+/// buddy-ai 档无 wb_accounts 置位链与 CN 探活表，仅计本档 streak/成功样本
+fn note_wb_chat_401(state: &WbView, uid: &str, name: &str) {
+    let key = streak_key(state.buddy_ai, uid);
+    let (streak, has_peer) = {
+        let mut streaks = safe_lock(wb_401_streak_map());
+        let now = now_ts();
+        let e = streaks.entry(key.clone()).or_insert((0u32, now));
+        if now - e.1 > WB_401_STREAK_WINDOW_SECS {
+            *e = (1u32, now);
+        } else {
+            e.0 = e.0.saturating_add(1);
+            e.1 = now;
+        }
+        // 同档隔离：只认本档成功样本（见 wb_401_peer_ok_of_same_region 注释）
+        let has_peer = safe_lock(wb_ok_ts_map())
+            .iter()
+            .any(|(u, ts)| {
+                wb_401_peer_ok_of_same_region(state.buddy_ai, &key, u, now - *ts < WB_401_PEER_OK_WINDOW_SECS)
+            });
+        (e.0, has_peer)
+    };
+    if state.buddy_ai {
+        return; // 国际档：无 wb_accounts 置位链，不污染 CN 侧探活表与成功样本表
+    }
+    crate::tasks::wb_common::note_wb_401(uid);
+    if wb_401_streak_should_mark(streak, has_peer) {
+        // 二轮审查修正（2026-12-24）：命中即无条件消耗计数（回到原语义）——
+        // 回调 None 的降级构造若不消耗，阈值后每次 401 都触发一条判定日志
+        // 刷屏；消耗后每满 3 次 401 至多一条，有界。回写仅在回调注入时进行
+        safe_lock(wb_401_streak_map()).remove(&key);
+        let reason = format!(
+            "网关连续 {} 次 401 且同池其他账号请求正常（交叉判定凭证已失效），需重新登录",
+            streak
+        );
+        state.logger.log_sched_event(&format!(
+            "wb 401 升级判定命中: uid={uid} name={name}；{}",
+            reason
+        ));
+        if let Some(cb) = &state.wb_mark_needs_relogin {
+            cb(uid, &reason);
+        }
+    }
+}
+
 // ==================== 审核模板映射热更新（T2.1） ====================
 
 /// 每请求读取外置映射表（fs_utils::read_json_cached：mtime+size 线程安全缓存，
@@ -2635,6 +2758,8 @@ pub(crate) fn run_wb_stream(
                                 return;
                             }
                             state.route_pool().note_success(win_uid);
+                            // issue #298 P2：成功样本记账 + 清本账号连续 401 计数
+                            note_wb_chat_success(state.buddy_ai, win_uid);
                             clear_model_failure(state, model);
                             // issue #206：成功请求解除该账号×该模型的冷却对
                             clear_account_model_cooldown(state, win_uid, model);
@@ -2753,6 +2878,8 @@ pub(crate) fn run_wb_stream(
                             //（status 仍为 401 即「refreshed 命中」路径，含边缘 HTML 401）
                             if status == 401 {
                                 detect_401_storm(&state, &picked.uid, &state.route_pool().name_of(&picked.uid));
+                                // issue #298 P2：连续 401 计数 + 同池交叉判定升级置位
+                                note_wb_chat_401(&state, &picked.uid, &state.route_pool().name_of(&picked.uid));
                             }
                             let kind = classify_wb_http_error(status, &resp_body);
                             if kind != ErrKind::None {
@@ -3265,6 +3392,8 @@ pub(crate) fn wb_aggregate_core(
                             // F-76① TTFT 入账
                             state.record_usage_bucket_ttfb(state.usage_bucket(), &model, win_uid, &key_id, true, stream, duration_ms, pt, ct, Some(ttfb_ms));
                             state.route_pool().note_success(win_uid);
+                            // issue #298 P2：成功样本记账 + 清本账号连续 401 计数
+                            note_wb_chat_success(state.buddy_ai, win_uid);
                             clear_model_failure(&state, &model);
                             // issue #206：成功请求解除该账号×该模型的冷却对
                             clear_account_model_cooldown(&state, win_uid, &model);
@@ -3481,6 +3610,8 @@ pub(crate) fn wb_aggregate_core(
                             //（status 仍为 401 即「refreshed 命中」路径，含边缘 HTML 401）
                             if status == 401 {
                                 detect_401_storm(&state, &picked.uid, &state.route_pool().name_of(&picked.uid));
+                                // issue #298 P2：连续 401 计数 + 同池交叉判定升级置位
+                                note_wb_chat_401(&state, &picked.uid, &state.route_pool().name_of(&picked.uid));
                             }
                             let kind = classify_wb_http_error(status, &resp_body);
                             if kind != ErrKind::None {
@@ -3968,6 +4099,8 @@ pub async fn wb_tool_exec_chat(
                                 //（status 仍为 401 即「refreshed 命中」路径，含边缘 HTML 401）
                                 if status == 401 {
                                     detect_401_storm(&state, &picked.uid, &state.route_pool().name_of(&picked.uid));
+                                    // issue #298 P2：连续 401 计数 + 同池交叉判定升级置位
+                                    note_wb_chat_401(&state, &picked.uid, &state.route_pool().name_of(&picked.uid));
                                 }
                                 let kind = classify_wb_http_error(status, &resp_body);
                                 if kind != ErrKind::None {
@@ -3991,6 +4124,8 @@ pub async fn wb_tool_exec_chat(
             match outcome {
                 Ok(c) => {
                     state.route_pool().note_success(&picked.uid);
+                    // issue #298 P2：成功样本记账 + 清本账号连续 401 计数
+                    note_wb_chat_success(state.buddy_ai, &picked.uid);
                     clear_model_failure(&state, &model);
                     // issue #206：成功请求解除该账号×该模型的冷却对
                     clear_account_model_cooldown(&state, &picked.uid, &model);
@@ -4980,4 +5115,77 @@ mod tests {
         let ms = budget_backoff_ms(100);
         assert!(ms >= 11_250 && ms < 18_750);
     }
+    // ==================== 连续 401 升级判定（issue #298 P2） ====================
+
+    #[test]
+    fn wb_401_streak_mark_requires_threshold_and_peer_sample() {
+        assert!(!wb_401_streak_should_mark(1, true));
+        assert!(!wb_401_streak_should_mark(2, true));
+        assert!(!wb_401_streak_should_mark(3, false));
+        assert!(!wb_401_streak_should_mark(10, false));
+        assert!(wb_401_streak_should_mark(3, true));
+        assert!(wb_401_streak_should_mark(5, true));
+    }
+
+    #[test]
+    fn wb_401_streak_tracker_success_resets_and_records() {
+        let uid = "wb-test-streak-a";
+        let peer = "wb-test-streak-b";
+        note_wb_chat_success(false, peer);
+        safe_lock(wb_401_streak_map()).insert(uid.to_string(), (2u32, now_ts()));
+        note_wb_chat_success(false, uid);
+        assert_eq!(
+            safe_lock(wb_401_streak_map()).get(uid).map(|e| e.0),
+            None,
+            "2xx 成功必须复位连续 401 计数（自愈即复位）"
+        );
+        assert!(
+            safe_lock(wb_ok_ts_map()).contains_key(peer)
+                && safe_lock(wb_ok_ts_map()).contains_key(uid),
+            "成功样本表按账号记账（交叉判定数据源）"
+        );
+        safe_lock(wb_401_streak_map()).remove(uid);
+        safe_lock(wb_ok_ts_map()).remove(uid);
+        safe_lock(wb_ok_ts_map()).remove(peer);
+    }
+
+    #[test]
+    fn wb_401_streak_buddy_ai_keys_isolated_from_cn() {
+        let cn_uid = "wb-test-streak-cn";
+        let intl_uid = "wb-test-streak-intl";
+        note_wb_chat_success(true, intl_uid);
+        assert!(!safe_lock(wb_ok_ts_map()).contains_key(intl_uid));
+        assert!(safe_lock(wb_ok_ts_map()).contains_key(&format!("g:{intl_uid}")));
+        note_wb_chat_success(false, cn_uid);
+        assert!(safe_lock(wb_ok_ts_map()).contains_key(cn_uid));
+        safe_lock(wb_ok_ts_map()).remove(&format!("g:{intl_uid}"));
+        safe_lock(wb_ok_ts_map()).remove(cn_uid);
+    }
+
+    /// CN 档 2xx 自愈必须同步清除 wb_common::RECENT_WB_401 探活表
+    #[test]
+    fn wb_401_chat_success_clears_recent_probe_marker() {
+        let uid = "wb-test-streak-clear";
+        crate::tasks::wb_common::clear_wb_401(uid);
+        crate::tasks::wb_common::note_wb_401(uid);
+        assert!(crate::tasks::wb_common::recent_wb_401(uid));
+        note_wb_chat_success(false, uid);
+        assert!(!crate::tasks::wb_common::recent_wb_401(uid));
+        crate::tasks::wb_common::note_wb_401(uid);
+        note_wb_chat_success(true, uid);
+        assert!(crate::tasks::wb_common::recent_wb_401(uid));
+        crate::tasks::wb_common::clear_wb_401(uid);
+    }
+
+    /// 同档过滤口径纯函数回归（issue #298 审查修复②）
+    #[test]
+    fn wb_401_peer_ok_same_region_filter() {
+        assert!(wb_401_peer_ok_of_same_region(false, "wb-a", "wb-b", true));
+        assert!(!wb_401_peer_ok_of_same_region(false, "wb-a", "g:wb-b", true));
+        assert!(wb_401_peer_ok_of_same_region(true, "g:wb-a", "g:wb-b", true));
+        assert!(!wb_401_peer_ok_of_same_region(true, "g:wb-a", "wb-b", true));
+        assert!(!wb_401_peer_ok_of_same_region(false, "wb-a", "wb-a", true));
+        assert!(!wb_401_peer_ok_of_same_region(false, "wb-a", "wb-b", false));
+    }
+
 }

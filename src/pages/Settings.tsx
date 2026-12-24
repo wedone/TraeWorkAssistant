@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
-import { Save, RotateCcw, ClipboardCheck } from 'lucide-react';
+import { Save, RotateCcw, ClipboardCheck, Search } from 'lucide-react';
 import PageHeader from '../components/PageHeader';
 import SchedulerTasksCard from '../components/SchedulerTasksCard';
 import { useAppStore } from '../store';
 import { withMinDelay } from '../lib/delay';
-import type { Settings as SettingsType } from '../types';
+import { api } from '../lib/tauri';
+import type { Settings as SettingsType, TraeAgentKeyStatus } from '../types';
 
 /**
  * Trae · 环境配置：签到行为 + 定时任务（自动续期 / 自动签到 / 自动同步服务器数据）。
@@ -23,9 +24,26 @@ export default function Settings() {
   // 防止挂载时旧快照把系统设置弹框等外部通道刚保存的值覆盖回滚
   const baselineRef = useRef<SettingsType | null>(null);
   const [saving, setSaving] = useState(false);
+  // issue #277：cloud_agent BASE_KEY 探针中状态 + 最近一次解析状态快照
+  const [probingKey, setProbingKey] = useState(false);
+  const [keyStatus, setKeyStatus] = useState<TraeAgentKeyStatus | null>(null);
+  // keyStatus 写入序号：挂载拉取、保存后刷新与探针并发时仅允许最新一次写入
+  const keyStatusReq = useRef(0);
+  const fetchKeyStatus = async () => {
+    const req = ++keyStatusReq.current;
+    try {
+      const st = await api.misc.traeAgentKeyStatus();
+      if (req === keyStatusReq.current) setKeyStatus(st);
+    } catch {
+      /* 状态徽标非关键路径，失败静默 */
+    }
+  };
 
   useEffect(() => {
     void refreshSettings();
+    // issue #277：挂载时拉一次 BASE_KEY 解析状态（来源徽标展示）
+    void fetchKeyStatus();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refreshSettings]);
 
   // settings 加载/变化时同步 form：仅初始化与「用户未编辑且与最新值有差异」两种情形
@@ -69,6 +87,8 @@ export default function Settings() {
     try {
       await withMinDelay(saveSettings(payload));
       baselineRef.current = form; // 保存成功后以提交内容为新基线，恢复对外部变化的跟随
+      // 保存成功后刷新 BASE_KEY 状态徽标（手动录入/清除后即时反映新来源，清掉 manual_invalid 残留）
+      await fetchKeyStatus();
       toast('success', '配置已保存');
     } catch {
       /* toast 已发出 */
@@ -81,6 +101,43 @@ export default function Settings() {
     if (settings) {
       setForm({ ...settings });
       baselineRef.current = settings;
+    }
+  };
+
+  // issue #277：BASE_KEY 来源中文标签（plaintext = 无任何 key 来源，走明文通道）
+  const KEY_SOURCE_LABEL: Record<string, string> = {
+    manual: '手动录入',
+    env: '环境变量',
+    auto: '自动提取',
+    builtin: '内置参考 key',
+    plaintext: '明文通道',
+  };
+
+  // issue #277：BASE_KEY 探针验证（零积分，经 create_agent_task 加密层校验）
+  const probeBaseKey = async () => {
+    setProbingKey(true);
+    try {
+      const req = ++keyStatusReq.current;
+      const r = await withMinDelay(api.misc.traeAgentKeyProbe());
+      if (req === keyStatusReq.current) setKeyStatus(r);
+      if (r.probe_result) {
+        if (r.probe_result.ok) {
+          toast('success', `BASE_KEY 探针通过（当前生效：${KEY_SOURCE_LABEL[r.resolved_source] ?? r.resolved_source} ${r.resolved_key_masked}）`);
+        } else if (r.probe_result.not_applicable === true) {
+          // 明文模式（未配置 key）探针不适用，非失败
+          toast('info', r.probe_result.message ?? '未配置 BASE_KEY（当前明文通道），无需探针');
+        } else {
+          toast('error', `BASE_KEY 探针失败：${r.probe_result.message ?? '未知原因'}`);
+        }
+      } else if (!r.manual_set && !r.env_set) {
+        toast('info', r.guidance ?? '未配置 BASE_KEY（当前明文通道）：请手动录入 64 位 hex，或设置环境变量 TRAE_AGENT_BASE_KEY');
+      } else {
+        toast('info', '沿用当前生效配置（手动/环境变量）');
+      }
+    } catch (e) {
+      toast('error', `探针验证失败：${String(e)}`);
+    } finally {
+      setProbingKey(false);
     }
   };
 
@@ -232,6 +289,56 @@ export default function Settings() {
           }
         />
       </div>
+
+      {/* issue #277：cloud_agent 通道 BASE_KEY（手动录入 > 环境变量 > 后端落盘槽 > 内置参考 key 兜底） */}
+      <section className="card p-4">
+        <div className="mb-1 flex items-center gap-2">
+          <h3 className="font-medium">Agent 通道 BASE_KEY</h3>
+        </div>
+        <p className="mb-3 text-xs text-slate-400">
+          cloud_agent 通道加密密钥（64 位 hex，全局一份、所有账号共用）。留空走明文 JSON 通道；配置后走 AES-256-GCM 加密通道，加密失败自动降级明文重发。
+        </p>
+        <div className="space-y-3 text-sm">
+          <div>
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={form.trae_agent_base_key ?? ''}
+                onChange={(e) => update('trae_agent_base_key', e.target.value.trim() || null)}
+                placeholder="64 位 hex（cloud_agent 通道加密密钥，留空走明文通道）"
+                className="input flex-1"
+              />
+              <button onClick={probeBaseKey} disabled={probingKey} className="btn-outline shrink-0">
+                <Search size={15} /> {probingKey ? '验证中…' : '探针验证'}
+              </button>
+            </div>
+            {form.trae_agent_base_key && !/^[0-9a-fA-F]{64}$/.test(form.trae_agent_base_key) && (
+              <p className="mt-1 text-xs text-red-500">格式非法：需 64 位 hex（当前值将被后端回退忽略）</p>
+            )}
+            <p className="mt-1 text-xs text-slate-400">
+              优先级：此处手动录入 &gt; 环境变量 <code className="text-[11px]">TRAE_AGENT_BASE_KEY</code> &gt; 后端维护的落盘槽（只读）&gt; 上游要求加密时以内置参考 key 兜底。落盘槽由后端维护，本页不编辑。
+            </p>
+            {keyStatus && (
+              <p className="mt-1 text-xs">
+                {keyStatus.manual_invalid ? (
+                  <span className="text-red-500">手动录入格式非法（需 64 位 hex），已回退下一级来源；</span>
+                ) : null}
+                {keyStatus.resolved_valid ? (
+                  <span className="text-slate-400">
+                    当前生效：{KEY_SOURCE_LABEL[keyStatus.resolved_source] ?? keyStatus.resolved_source}{' '}
+                    <code className="text-[11px]">{keyStatus.resolved_key_masked}</code>
+                    （加密模式，加密失败自动降级明文重发）
+                  </span>
+                ) : (
+                  <span className="text-slate-400">
+                    当前走明文通道（未配置 key）；手动录入或环境变量 TRAE_AGENT_BASE_KEY 均可切换加密模式
+                  </span>
+                )}
+              </p>
+            )}
+          </div>
+        </div>
+      </section>
 
       {/* 看板展示（issue #82 T6.1）：会话明细概述开关 */}
       <section className="card p-4">

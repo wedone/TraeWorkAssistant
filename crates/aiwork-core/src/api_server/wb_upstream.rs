@@ -227,6 +227,8 @@ pub fn make_wb_request(
             let body_text = resp
                 .into_string()
                 .unwrap_or_else(|e| format!("<响应体读取失败: {e}>"));
+            // 需求（2026-12-24）：非正确处理返回的响应详细信息落 app.log
+            crate::fs_utils::log_upstream_response_detail("wb_chat", code, &body_text);
             Err((code, body_text, retry_after))
         }
         Err(e) => {
@@ -240,6 +242,7 @@ pub fn make_wb_request(
             } else {
                 format!("传输错误: {}", e)
             };
+            crate::fs_utils::log_upstream_response_detail("wb_chat", 502, &detail);
             Err((502, detail, None))
         }
     }
@@ -914,7 +917,7 @@ pub fn refresh_access_token_for(
 
 /// buddy-ai（国际池）网关 401 续期：镜像 [`refresh_access_token`] 的锁序与二次检查，
 /// 表（buddy_ai_tokens + buddy-ai vault ns）/ 端点 / UA 全部国际档。
-/// 回写为合并式（保留 rec 其他字段——`last_daily_chat` 打卡幂等戳 / uid 兜底不得抹除）
+/// 回写为合并式（保留 rec 其他字段——`last_daily_chat` 签到幂等戳 / uid 兜底不得抹除）
 fn refresh_access_token_intl(
     data_dir: &std::path::Path,
     account_id: &str,
@@ -1005,7 +1008,7 @@ fn refresh_access_token_intl(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
-    // 合并写回：锁外重读最新 store，在其上更新四键（并发刷新/打卡幂等戳互不覆盖），
+    // 合并写回：锁外重读最新 store，在其上更新四键（并发刷新/签到幂等戳互不覆盖），
     // rt 轮换响应缺失时保留旧值
     {
         let mut r = buddy_ai_token_store_load(data_dir)

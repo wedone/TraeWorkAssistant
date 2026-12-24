@@ -24,13 +24,13 @@
 //!    HTTP 202 即受理）——**set_model 必发**（省钱红线：缺省按 Auto 模型计费扣积分，
 //!    免费模型钉 deepseek-v4.1-flash；外部项目踩坑实证）
 //! ⑤ GET  /console/as/conversations/{id}（data.status == "completed"）
-//! ⑥ POST /v2/billing/meter/get-user-resource（TotalDosage 对比打卡前快照）
+//! ⑥ POST /v2/billing/meter/get-user-resource（TotalDosage 对比签到前快照）
 
 use serde_json::{json, Value};
 
 use crate::state::AppState;
 
-/// 打卡跑轮免费模型（§4.5 补篇省钱红线：set_model 必发钉免费档）
+/// 签到跑轮免费模型（§4.5 补篇省钱红线：set_model 必发钉免费档）
 pub const FREE_MODEL: &str = "deepseek-v4.1-flash";
 /// 建会话 prompt（外部项目同款最小一轮）
 const PROMPT_TEXT: &str = "Hi";
@@ -484,16 +484,37 @@ fn checkin_claim(
     match resp {
         Ok(r) => {
             status = r.status();
-            if let Ok(parsed) = r.into_json::<serde_json::Value>() {
-                v = parsed;
-                parsed_ok = true;
+            // 需求（2026-12-24）：响应不可解析时原体曾被整体丢弃（零痕迹），
+            // 先读原文再解析，失败详情经统一净化落 app.log。R3：读取失败同样
+            // 带标记落日志（折叠空串仍零痕迹）
+            let raw = r
+                .into_string()
+                .unwrap_or_else(|e| format!("<响应体读取失败: {e}>"));
+            match serde_json::from_str::<serde_json::Value>(&raw) {
+                Ok(parsed) => {
+                    v = parsed;
+                    parsed_ok = true;
+                }
+                Err(_) if !raw.trim().is_empty() => {
+                    crate::fs_utils::log_upstream_response_detail("buddy_ai_checkin", status, &raw);
+                }
+                Err(_) => {}
             }
         }
         Err(ureq::Error::Status(code, r)) => {
             status = code;
-            if let Ok(parsed) = r.into_json::<serde_json::Value>() {
-                v = parsed;
-                parsed_ok = true;
+            let raw = r
+                .into_string()
+                .unwrap_or_else(|e| format!("<响应体读取失败: {e}>"));
+            match serde_json::from_str::<serde_json::Value>(&raw) {
+                Ok(parsed) => {
+                    v = parsed;
+                    parsed_ok = true;
+                }
+                Err(_) if !raw.trim().is_empty() => {
+                    crate::fs_utils::log_upstream_response_detail("buddy_ai_checkin", code, &raw);
+                }
+                Err(_) => {}
             }
         }
         Err(_) => {}
@@ -606,9 +627,9 @@ fn credits_writeback(
         info.expire_secs,
         Some(packages),
     ) {
-        crate::fs_utils::app_log(&state.data_dir, &format!("buddy-ai: 打卡积分回写失败 {acct_id}: {err}"));
+        crate::fs_utils::app_log(&state.data_dir, &format!("buddy-ai: 签到积分回写失败 {acct_id}: {err}"));
     }
-    // 审查 #4：打卡到账同步拨进运行期网关 buddy_ai_pool（qoder/wb 先例）——
+    // 审查 #4：签到到账同步拨进运行期网关 buddy_ai_pool（qoder/wb 先例）——
     // 键位口径：buddy-ai 网关装配以账号 id 充当条目 uid（审查 H2 复核）；
     // expire None 不抹池内旧值（防 expire_first「先到期优先」误压）
     if let Some(shared) = shared {
@@ -658,7 +679,7 @@ fn with_backoff<T>(mut f: impl FnMut() -> Result<T, BackoffErr>) -> Result<T, St
     Err(last)
 }
 
-/// 单账号打卡结果事件（NDJSON 契约对齐 wb-checkin：index 由整轮填充）
+/// 单账号签到结果事件（NDJSON 契约对齐 wb-checkin：index 由整轮填充）
 fn result_ev(id: &str, name: &str, status: &str, message: &str) -> Value {
     json!({ "id": id, "name": name, "status": status, "message": message })
 }
@@ -677,7 +698,7 @@ impl Drop for SseShutdownGuard {
     }
 }
 
-/// 单账号打卡全链（§4.5 补篇 ①-⑥）。返回事件；幂等戳成功才落盘（不成功不记打卡）。
+/// 单账号签到全链（§4.5 补篇 ①-⑥）。返回事件；幂等戳成功才落盘（不成功不记签到）。
 #[allow(clippy::too_many_lines)]
 fn process_account(
     state: &AppState,
@@ -706,7 +727,7 @@ fn process_account(
     };
 
     // 幂等戳：token rec `last_daily_chat`（本地日期；成功才落盘）。
-    // 读段持每账号刷新锁：打卡与网关 401 自愈/手动续期共享一把锁（R-2a rt 轮换
+    // 读段持每账号刷新锁：签到与网关 401 自愈/手动续期共享一把锁（R-2a rt 轮换
     // 一次一换，读-用-写跨 120s+ 六步链窗口，无锁会把并发轮换的新凭证读旧）
     let refresh_lock = crate::tasks::wb_common::refresh_lock_for(acct_id);
     let _read_guard = refresh_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -718,11 +739,11 @@ fn process_account(
         .unwrap_or_default();
     let last = rec.get("last_daily_chat").and_then(Value::as_str).unwrap_or("");
     if last == today_stamp() {
-        return result_ev(acct_id, nickname, "already", "今日已完成每日签到");
+        return result_ev(acct_id, nickname, "already", "今日已完成签到");
     }
     // 审查修复（P1）：六步链用锁内读到的最新凭证——轮次开始快照的 token 可能在
     // 锁内读段前后已被续期/401 自愈轮换，继续用旧值整链 401 且被调度器判
-    // permanent 当日剔除（漏打卡）；锁内读到了新值就改用新值
+    // permanent 当日剔除（漏签到）；锁内读到了新值就改用新值
     let token = rec
         .get("access_token")
         .and_then(Value::as_str)
@@ -731,7 +752,7 @@ fn process_account(
     // 锁释放（六步链执行期不持锁——避免阻塞并发的凭证续期；写段见下方二次加锁）
     drop(_read_guard);
 
-    // ⑥ 前置：打卡前积分快照（失败不阻塞打卡——到账校验是加分项不是门槛）
+    // ⑥ 前置：签到前积分快照（失败不阻塞签到——到账校验是加分项不是门槛）
     let before = fetch_dosage_info(agent, base, token, uid);
     log_parse_diag(state, acct_id, &before);
 
@@ -891,7 +912,7 @@ fn process_account(
 
     // ③ ACP 通道：GET link（SSE）→ 响应头 Acp-Connection-Id。
     // SSE GET 用无整体超时的专用 agent（2026-10-16 二号账号 stuck working 整改）：
-    // 流由读线程持续消费（读线程 detached，阻塞的是它自己不是打卡线程），
+    // 流由读线程持续消费（读线程 detached，阻塞的是它自己不是签到线程），
     // acp_agent 的 30s 整体超时会在读线程 30s 后掐断 SSE → turn 被服务端中止。
     // M2 审查修复：补 timeout_read——原实现仅 timeout_connect，读线程 read_line
     // 在服务端既不发数据也不关流时永久阻塞（线程+socket 泄漏）。240s 大于
@@ -979,7 +1000,7 @@ fn process_account(
                                 &rd_data_dir,
                                 &format!("buddy-ai: ACP 服务端请求 {summary}（conv 诊断）"),
                             );
-                            // 发送失败 = 本账号打卡流程已结束（接收端 drop）→ 读线程退出，
+                            // 发送失败 = 本账号签到流程已结束（接收端 drop）→ 读线程退出，
                             // 防「stuck working/失败」场景下线程+socket 无限累积
                             if acp_ev_tx.send(summary).is_err() {
                                 break;
@@ -1182,7 +1203,7 @@ fn process_account(
                 if first_poll_err.is_none() {
                     crate::fs_utils::app_log(
                         &state.data_dir,
-                        &format!("buddy-ai: 打卡轮询异常（conv={conv_id}）：{e}"),
+                        &format!("buddy-ai: 签到轮询异常（conv={conv_id}）：{e}"),
                     );
                     first_poll_err = Some(e.clone());
                 }
@@ -1224,7 +1245,7 @@ fn process_account(
         ));
     }
 
-    // ⑥ 到账校验 + 幂等戳落盘 + 池快照回写（成功才落盘，§4.5：不成功不记打卡）
+    // ⑥ 到账校验 + 幂等戳落盘 + 池快照回写（成功才落盘，§4.5：不成功不记签到）
     // issue #275 改版补试：completed 不再自动入账——链尾补试一次领取，成功回执
     // 或余额增长才算到账。领取未取得回执时**不落幂等戳、报 fail**交冷却重试
     //（30 分钟后重试轮主路径探测即见未领态直接领取，秒级收口）；标 success 会
@@ -1252,22 +1273,26 @@ fn process_account(
     // 池快照回写（after 口径；before/after 不可用时跳过不阻塞成功语义）
     credits_writeback(state, agent, base, token, uid, acct_id, shared, after.clone());
     let msg = match (claim_ok, gain) {
-        (true, Some(g)) => format!("活跃打卡完成，{}（积分 +{g:.0}：{:.0} → {:.0}）",
+        (true, Some(g)) => format!("签到完成，{}（积分 +{g:.0}：{:.0} → {:.0}）",
             claim_msg,
             before.as_ref().map(|b| b.total).unwrap_or(0.0),
             after.as_ref().map(|a| a.total).unwrap_or(0.0)),
-        (true, None) => format!("活跃打卡完成，{claim_msg}"),
+        (true, None) => format!("签到完成，{claim_msg}"),
         // claim_ok=false 但 gain=Some：领取回执缺失但余额确实涨了（延迟到账已落地），
         // 按成功落戳，文案如实标注回执缺失
         (false, Some(g)) => format!(
-            "活跃打卡完成，积分 +{g:.0}（{:.0} → {:.0}）；签到回执未取得（{claim_msg}），按余额增长确认到账",
+            "签到完成，积分 +{g:.0}（{:.0} → {:.0}）；签到回执未取得（{claim_msg}），按余额增长确认到账",
             before.as_ref().map(|b| b.total).unwrap_or(0.0),
             after.as_ref().map(|a| a.total).unwrap_or(0.0)),
         // claim_ok=false && gain=Some 才到达 success；此分支不可达，防御性保留
-        (false, None) => format!("活跃打卡完成（会话 completed）；签到回执未取得（{claim_msg}），积分到账未确认"),
+        (false, None) => format!("签到完成（会话 completed）；签到回执未取得（{claim_msg}），积分到账未确认"),
     };
     let mut ev = result_ev(acct_id, nickname, "success", &msg);
-    // P2：积分增量随事件落盘（打卡结果表 reward 列，趋势/日历展示用）
+    // P2：积分增量随事件落盘（签到结果表 reward 列，趋势/日历展示用）。
+    // 审查注记（2026-12-24 H，与 buddy_ai.rs 快照口径注释同步）：credit_delayed
+    // （延迟到账）且余额未增长时 claim_credit/gain 均为 None → success 行不含
+    // reward 键（非恒写）——快照 earned 双源口径需容忍缺键，该形态靠余额差分
+    // 跨日追认
     if let Some(g) = claim_credit.or(gain) {
         ev["reward"] = json!(g);
     }
@@ -1275,7 +1300,7 @@ fn process_account(
 }
 
 /// ACP 服务端→客户端请求代答（SSE 读线程调用）：request_permission 放行首个
-/// allow 选项（打卡是沙箱内最小「Hi」轮，代答与网页端默认放行同效）；其余方法
+/// allow 选项（签到是沙箱内最小「Hi」轮，代答与网页端默认放行同效）；其余方法
 /// 回 -32601，避免 turn 因等客户端应答而挂死。返回事件摘要供诊断流。
 fn acp_answer_request(
     agent: &ureq::Agent,
@@ -1354,7 +1379,7 @@ const SENSITIVE_KEYS: [&str; 9] = [
 /// ① 先脱敏——响应可能携带沙箱凭证（② 步的 token/link 等），原样序列化会经
 ///    NDJSON 进度事件广播 + app_log 明文落盘（长期存储泄漏面）；
 /// ② 再截断——serde_json 输出 UTF-8 原文，按字节切片遇非 ASCII（中文错误文案）
-///    不是字符边界会 panic 且 panic 沿 process_account 展开杀掉整轮打卡线程
+///    不是字符边界会 panic 且 panic 沿 process_account 展开杀掉整轮签到线程
 fn trim_json(v: &Value) -> String {
     let mut redacted = v.clone();
     redact_sensitive(redacted.as_object_mut(), &SENSITIVE_KEYS);
@@ -1389,13 +1414,13 @@ fn redact_sensitive(obj: Option<&mut serde_json::Map<String, Value>>, keys: &[&s
     }
 }
 
-/// 打卡整轮：buddy-ai 池全账号串行（NDJSON 管线复用 wb-checkin 契约）。
+/// 签到整轮：buddy-ai 池全账号串行（NDJSON 管线复用 wb-checkin 契约）。
 /// 返回 done 事件（ok/already/failed 计数），供调度器/CLI 直接消费。
 /// `uids`：账号过滤（随机签到模式到期子集；None/空 = 全量，对齐 wb/qoder
 /// opts.uids 语义）
 pub fn run_checkin_round(state: &AppState, uids: Option<Vec<String>>, emit: &mut dyn FnMut(&Value)) -> Value {
     // 跨进程互斥（审查修复，对齐 qoder_checkin::run_checkin_round 同款）：CLI
-    // （--task-run buddy-ai-checkin）与服务进程（UI 手动打卡/调度器/启动补签）可
+    // （--task-run buddy-ai-checkin）与服务进程（UI 手动签到/调度器/启动补签）可
     // 并发整轮——进程内轮次锁对 CLI 独立进程无效，结果落库 load→改→save 会丢行
     // + 同账号重复请求上游。锁进轮次函数内（三路调用共用一处）；3s 等待区分
     // 瞬时竞争与对方长跑。抢锁失败一律 fail-closed 幂等跳过（done 带
@@ -1411,13 +1436,13 @@ pub fn run_checkin_round(state: &AppState, uids: Option<Vec<String>>, emit: &mut
         let reason = lock_fail.as_ref().map(|f| f.describe()).unwrap_or_default();
         crate::fs_utils::app_log(
             &state.data_dir,
-            &format!("[buddy-ai] 打卡未执行（{reason}），本轮幂等跳过"),
+            &format!("[buddy-ai] 签到未执行（{reason}），本轮幂等跳过"),
         );
         let done = json!({
             "type": "done", "ok": 0, "already": 0, "failed": 0,
             // 归因如实（审查修复）：机制性失败（锁创建/等待系统错误）≠ 他方占用，
-            // 恒写「其他进程正在执行打卡」会误导（UI 手动打卡展示此文案）
-            "skipped": format!("打卡未执行（{reason}），本轮幂等跳过"),
+            // 恒写「其他进程正在执行签到」会误导（UI 手动签到展示此文案）
+            "skipped": format!("签到未执行（{reason}），本轮幂等跳过"),
             "skipped_busy": true,
         });
         emit(&done);
@@ -1461,7 +1486,7 @@ pub fn run_checkin_round(state: &AppState, uids: Option<Vec<String>>, emit: &mut
 
     let gap_secs = crate::models::effective_checkin_gap(state.settings().buddy_ai_checkin_gap_secs);
     // 网关运行态共享句柄（审查 #4 运行期回写）：网关未启动/未注册时为 None，
-    // 打卡到账的运行池拨新跳过（持久池回写不受影响）
+    // 签到到账的运行池拨新跳过（持久池回写不受影响）
     let shared = crate::api_server::runtime::gateway_shared();
     let mut events: Vec<Value> = Vec::new();
     for (i, (id, name, pool_uid)) in accounts.iter().enumerate() {
@@ -1505,8 +1530,8 @@ pub fn run_checkin_round(state: &AppState, uids: Option<Vec<String>>, emit: &mut
     let already = events.iter().filter(|e| e["status"] == "already").count();
     let failed = events.len() - ok - already;
 
-    // P2：打卡结果按日落库（镜像 wb_checkin_results，90 天裁剪；同 uid 同日以
-    // 最后一次为准——重试轮自然合并为最终态）。落库失败仅日志，不影响打卡结果
+    // P2：签到结果按日落库（镜像 wb_checkin_results，90 天裁剪；同 uid 同日以
+    // 最后一次为准——重试轮自然合并为最终态）。落库失败仅日志，不影响签到结果
     {
         let now = chrono::Local::now();
         let date = now.format("%Y-%m-%d").to_string();
@@ -1592,7 +1617,7 @@ pub fn run_checkin_round(state: &AppState, uids: Option<Vec<String>>, emit: &mut
         }
         root["results"] = Value::Array(merged);
         if let Err(err) = crate::store::docs::buddy_ai_checkin_results_save(&db, &root) {
-            crate::fs_utils::app_log(&state.data_dir, &format!("buddy-ai: 打卡结果落库失败: {err}"));
+            crate::fs_utils::app_log(&state.data_dir, &format!("buddy-ai: 签到结果落库失败: {err}"));
         }
     }
 

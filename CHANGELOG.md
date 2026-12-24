@@ -6,6 +6,30 @@
 
 ---
 
+## [1.7.8] · 2026-12-24 · 语义移植 main 96a8ffc5 => 3.9.15（Trae 切换 cloud_agent 通道 + 图片输入 + 工具调用与会话稳定性 + API Key 只调度所选池 + 上游异常响应日志 + 打卡改签到）
+
+> Web/Docker 适配：桌面版「本机 Trae 客户端 harness.dll 自动扫描提取 BASE_KEY」裁剪为「手动录入 > 环境变量 TRAE_AGENT_BASE_KEY > 后端维护落盘槽 > 探针验证缓存 > 内置参考 key 兜底」，环境配置页提供手动录入 + 「探针验证」（零积分）；`CodeBuddy → WorkBuddy Code` 桌面指纹适配与 DSH 生态接入引导（桌面专属页面）不移植。
+
+### 新功能
+- **Trae 池切换 cloud_agent 通道（issue #277）**：整池改走官方 Trae CN 3.4.x `create_agent_task` 端点；明文 JSON 与 AES-256-GCM 加密双模式自适应（明文优先，被上游加密层拒绝自动切加密；加密 key 瀑布换级 + 连续失败熔断自动降明文 + 换 key 自动恢复）；消息历史扁平化续写、工具映射与别名改写兼容；请求级错误（crypto/base64/8000001/5100000）不冷却账号。
+- **Trae 池图片输入支持（PR #302）**：图片经 Trae IDE 资源上传转账号维度 `image_id`（20MB 上限、魔数嗅探、SSRF 校验、1h 缓存）；换号重试按新账号独立上传，上传失败降级 `[image]` 文本占位；含图请求跳过首字对冲；不支持图片的模型 fail-closed 400。
+- **cloud_agent 工具调用与会话稳定性（PR #303）**：上游拆片长参数按 `toolcall_id` 累积合并；`conversation_id` 多级锚点防注入块漂移；工具名安全净化去重并级联响应侧逆映射；model_name 按模型表内部名映射；SSE error 字符串 code 与 `{"error":{...}}` 包装形态均可解析。
+- **API Key「只调度所选池」开关（`bind_pool_strict`）**：勾选后候选序仅绑定池，绑定池不可用即显式报错不跨池回退；Key 列表展示「仅此池」徽标。
+- **上游异常响应详情日志**：外部请求 API 非正确处理返回（非 2xx / 200 但 JSON 不可解析 / 传输层故障）响应详情经净化（JWT/长 hex/opaque token 掩码、单行化、2000 字符截断）落 `logs/app.log`。
+- **Trae 消耗明细双源分段（issue #296）**：2026-12-22 起改用新用量接口，多模型会话按明细比例拆分。
+
+### 修复与加强
+- **请求体 content 归一化（issue #299）**：`messages[].content` 为 null/缺字段/空数组统一归一化空串；空 `messages` 本地 400 不透传。
+- **WB 模型目录同步逐号顺延（issue #297）**：首个账号 token 失效时逐账号尝试，成功账号交叉确认同档 401/403 死号并置位 `needs_relogin`（CN/国际档隔离）。
+- **WB 凭证吊销全链路可观测（issue #298）**：`ensure_fresh` 消费刷新失败分类（Auth 置位、429/408 归瞬态不误杀）；网关连续 401 + 同池新近成功样本交叉判定升级置位；2xx 自愈同步清近期 401 探针表；`mark_needs_relogin` 按 reason 主干去重并留痕落库结果。
+- **BuddyAI 积分统计与文案**：快照 `earned` 改「余额差分 + 当日签到 reward」双源取大；全站「打卡」统一改「签到」（含后端日志/调度文案/前端各页）。
+- **日志页刷新（issue #300）**：顶部「刷新」按当前视图/筛选/页码重查（`latestRef` 双轨 + `reloadTick`），原始日志视图重拉当前日期内容。
+
+### 验证
+- 本机不做编译/测试，交由 GitHub CI（`.github/workflows/docker-image.yml`：`cargo test --workspace` + `npm ci && npm run build`）验证。
+
+---
+
 ## [1.7.7] · 2026-12-22 · 语义移植 main 14b13249 => 96a8ffc5（思考链透传完善 + 安静 EOF 截断 + 模型冷却归因可观测 + WB 签到显式 permanent + 前端守卫补齐）
 
 > 跳过桌面/OS 专属项：Tauri 2.12.7 升级与 tao teardown 退出兜底（714f6487，桌面壳专属）。升版 3.9.14 不适用（本分支版本自管）。

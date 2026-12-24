@@ -495,7 +495,7 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
         "buddy-ai-renew" => crate::commands::workbuddy::buddy_ai_renew_task(state),
         "buddy-ai-catalog-sync" => crate::commands::workbuddy::buddy_ai_catalog_sync_impl(state)
             .map(|n| serde_json::json!({ "ok": true, "models": n })),
-        // Buddy 国际版每日活跃打卡（T4 审查修复：调度器有 buddy-ai-checkin 分支，
+        // Buddy 国际版每日签到（T4 审查修复：调度器有 buddy-ai-checkin 分支，
         // run_cli_task 却无对应分发——`--task-run buddy-ai-checkin` 落入未知任务
         // 报错退出）。口径对齐 scheduler.rs 同名分支：抢轮次锁与 UI 路径互斥
         //（skipped_busy 幂等跳过）；存在失败账号返 Err（退出码可见，NDJSON 事件
@@ -564,7 +564,7 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
                         .unwrap_or(0);
                     if failed > 0 {
                         Err(format!(
-                            "buddy-ai 打卡：{ok} 成功 / {already} 已完成 / {failed} 失败"
+                            "buddy-ai 签到：{ok} 成功 / {already} 已完成 / {failed} 失败"
                         ))
                     } else {
                         Ok(done)
@@ -572,7 +572,7 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
                 }
                 Err(_) => Ok(serde_json::json!({
                     "ok": true,
-                    "skipped": "已有 buddy-ai 打卡任务在执行中，本轮跳过",
+                    "skipped": "已有 buddy-ai 签到任务在执行中，本轮跳过",
                     "skipped_busy": true
                 })),
                 },

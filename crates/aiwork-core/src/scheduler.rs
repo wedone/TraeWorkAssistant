@@ -22,7 +22,7 @@
 //!
 //! ## Buddy 国际版任务（移植 main f5f2cd3..61cc245）
 //!
-//! - `buddy-ai-checkin`（09:20，默认关）：每日活跃打卡轮次（settings.buddy_ai_checkin_enabled）；
+//! - `buddy-ai-checkin`（09:20，默认关）：每日签到轮次（settings.buddy_ai_checkin_enabled）；
 //! - `buddy-ai-renew`（10:35，默认开）：凭证兜底续期（lazy 48h）；
 //! - `buddy-ai-credits-sync`（23:45，默认 daily）：积分数据同步，五模式 settings 驱动
 //!   （off/hourly/every_hours/every_days/daily，新增 SchedPlan::EveryDays 档；docker
@@ -115,9 +115,9 @@ const TASKS: &[SchedTask] = &[
     // 负责压缩历史行体积
     SchedTask { key: "qoder-sessions-compact", name: "Qoder 会话流水定时合并", hhmm: "04:30" },
     // ── Buddy 国际版四任务（移植 main f5f2cd3..61cc245）────────────────────────
-    // Buddy 国际版每日活跃打卡：网页会话 + 沙箱 ACP 六步链跑完一轮 → 服务端自动
+    // Buddy 国际版每日签到：网页会话 + 沙箱 ACP 六步链跑完一轮 → 服务端自动
     // 入账积分（无 claim 端点）；开关独立（buddy_ai_checkin_enabled，默认关）
-    SchedTask { key: "buddy-ai-checkin", name: "Buddy 国际版每日活跃打卡", hhmm: "09:20" },
+    SchedTask { key: "buddy-ai-checkin", name: "Buddy 国际版每日签到", hhmm: "09:20" },
     // Buddy 国际版凭证兜底续期（对齐国内 wb-renew）：lazy 48h——AT 到期前 48h 内
     // 才真正刷新；开关独立（buddy_ai_renew_enabled，默认开）
     SchedTask { key: "buddy-ai-renew", name: "Buddy 国际版凭证兜底续期", hhmm: "10:35" },
@@ -190,7 +190,7 @@ const JITTER_CAPABLE: &[&str] =
 const DEFAULT_JITTER_MINUTES: i64 = 30;
 /// 随机延迟窗上限（分钟）：过大易错过活动窗口，前端输入框同口径 0–120
 const MAX_JITTER_MINUTES: i64 = 120;
-/// 有活动时间窗的签到任务：Qoder 0 点签到 + 10 点登录奖励、Buddy 每日活跃打卡，
+/// 有活动时间窗的签到任务：Qoder 0 点签到 + 10 点登录奖励、Buddy 每日签到，
 /// 延迟上限收紧到默认 30 分钟，避免晚于活动窗口漏领（前端输入框同步收紧）
 const JITTER_WINDOW_TASKS: &[&str] = &["qoder-checkin", "buddy-ai-checkin"];
 /// 任务生效的随机延迟上限（分钟）
@@ -508,7 +508,7 @@ fn tick_at(st: &AppState, now: &chrono::DateTime<chrono::Local>) {
                 // 落日志——有意取舍（定调）：这类任务无奖励属性、空池空转无收益，
                 // mark_run 关闭当日重复触发可防空转；当日新增账号次日生效可接受
                 //（需即刻巡检可手动触发）。奖励型签到任务豁免（漏跑=丢收益）：
-                // buddy-ai 每日活跃打卡、trae/wb/qoder 每日签到空池改打
+                // buddy-ai 每日签到、trae/wb/qoder 每日签到空池改打
                 // skipped_empty_pool，当日导入账号后下一 tick 正常补打。新增空池
                 // 任务若同属「漏跑=丢收益」语义，须同款豁免
                 if v.get("skipped_busy").is_some() {
@@ -1335,13 +1335,13 @@ pub(crate) fn run_task(key: &str, st: &AppState) -> Result<Value, String> {
         }
         // WorkBuddy token 兜底续期：与 `--task-run wb-renew` 同款（lazy 24h）
         "wb-renew" => Ok(crate::tasks::wb_checkin::run_renew_only(st, 24)),
-        // Buddy 国际版每日活跃打卡（移植 main）：抢轮次锁与 UI 路径互斥。
+        // Buddy 国际版每日签到（移植 main）：抢轮次锁与 UI 路径互斥。
         // T7/BL-5 定调（移植 main）：buddy-ai 凭证失效可经网关 401 自愈/续期轮换
         // 新值，无永久剔除——retryable = failed 全量，返 Err 交 30 分钟冷却重试。
         // 审查修复（第二轮，永久失败门限）：连续 N 次全轮失败时当日暂停自动重试与
         // 失败通知——失效凭证（封禁/会话失效/refresh 永久拒绝）触发的整轮失败本
         // 不可自愈，全天 30min 冷却 + 每日首败通知是纯噪声；达门限后改返 Ok + 跳过
-        // 直至次日或用户手动重试（手动 UI 打卡会清零）。跨日重置
+        // 直至次日或用户手动重试（手动 UI 签到会清零）。跨日重置
         "buddy-ai-checkin" => {
             const FAIL_STREAK_CAP: i64 = 3;
             let today = chrono::Local::now().format("%Y-%m-%d").to_string();
@@ -1355,12 +1355,12 @@ pub(crate) fn run_task(key: &str, st: &AppState) -> Result<Value, String> {
                 fs_utils::app_log(
                     &st.data_dir,
                     &format!(
-                        "buddy-ai: 连续 {streak} 次打卡失败，今日暂停自动重试（多为凭证失效，请到 BuddyAI 账号页重新授权或续期；手动打卡一次可清零）"
+                        "buddy-ai: 连续 {streak} 次签到失败，今日暂停自动重试（多为凭证失效，请到 BuddyAI 账号页重新授权或续期；手动签到一次可清零）"
                     ),
                 );
                 return Ok(json!({
                     "ok": true,
-                    "skipped": format!("连续 {streak} 次打卡失败，今日暂停自动重试"),
+                    "skipped": format!("连续 {streak} 次签到失败，今日暂停自动重试"),
                     "skipped_fail_streak": true,
                 }));
             }
@@ -1406,7 +1406,7 @@ pub(crate) fn run_task(key: &str, st: &AppState) -> Result<Value, String> {
             let Ok(_round) = crate::commands::workbuddy::try_acquire_buddy_ai_round() else {
                 // skipped_busy：抢不到轮次锁（UI 路径在跑）= 幂等跳过而非失败（对齐
                 // wb-checkin/qoder-checkin）——返 Err 会触发当日首败误报通知
-                return Ok(json!({ "ok": true, "skipped": "已有 buddy-ai 打卡任务在执行中，本轮跳过", "skipped_busy": true }));
+                return Ok(json!({ "ok": true, "skipped": "已有 buddy-ai 签到任务在执行中，本轮跳过", "skipped_busy": true }));
             };
             let mut events: Vec<Value> = Vec::new();
             let mut done = crate::tasks::buddy_ai_checkin::run_checkin_round(st, uids_filter, &mut |ev| {
@@ -1435,11 +1435,11 @@ pub(crate) fn run_task(key: &str, st: &AppState) -> Result<Value, String> {
                 );
             }
             if failed > 0 {
-                // 失败明细落 app_log（对齐 main 蓝本「定时打卡失败明细」格式）
+                // 失败明细落 app_log（对齐 main 蓝本「定时签到失败明细」格式）
                 fs_utils::app_log(
                     &st.data_dir,
                     &format!(
-                        "buddy-ai: 定时打卡失败明细——{}",
+                        "buddy-ai: 定时签到失败明细——{}",
                         events
                             .iter()
                             .filter(|e| e.get("status").and_then(Value::as_str) == Some("fail"))
@@ -1455,7 +1455,7 @@ pub(crate) fn run_task(key: &str, st: &AppState) -> Result<Value, String> {
                     ),
                 );
                 return Err(format!(
-                    "buddy-ai 打卡：{ok} 成功 / {already} 已完成 / {failed} 失败（稍后自动重试，streak={new_streak}）"
+                    "buddy-ai 签到：{ok} 成功 / {already} 已完成 / {failed} 失败（稍后自动重试，streak={new_streak}）"
                 ));
             }
             Ok(done)
@@ -2044,7 +2044,7 @@ fn write_entry(st: &AppState, key: &str, entry: Value) {
 }
 
 /// 结果 JSON → 单行摘要（含 summary 字段直接取用；签到轮次取 ok/already/failed
-/// 计数，buddy-ai 打卡用「已完成」措辞，其余截断展示；task_key 供轮次措辞分型）
+/// 计数，buddy-ai 签到用「已完成」措辞，其余截断展示；task_key 供轮次措辞分型）
 fn summarize(v: &Value, task_key: &str) -> String {
     if let Some(s) = v.get("summary").and_then(Value::as_str) {
         return s.to_string();

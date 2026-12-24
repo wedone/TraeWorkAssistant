@@ -182,3 +182,254 @@ pub fn settings_set(state: &AppState, patch: serde_json::Value) -> Result<(), St
         Ok::<_, String>(true)
     })
 }
+
+// ==================== Trae cloud_agent BASE_KEY（issue #277，Web-only 适配） ====================
+// 桌面版从本机 Trae 客户端 harness.dll 自动扫描候选 key；Web/Docker 版无本地客户端，
+// 裁掉本地扫描：仅保留 手动录入 > 环境变量 TRAE_AGENT_BASE_KEY > 后端落盘槽
+// （trae_agent_base_key_auto）> 探针验证缓存 > 内置参考 key 兜底（仅上游要求加密时）。
+
+/// 探针结果（前端 TraeAgentKeyStatus.probe_result 形态）
+#[derive(Serialize)]
+pub struct ProbeOutcome {
+    pub ok: bool,
+    /// true = 探针不适用（当前为明文默认态，非失败态）；恒写
+    pub not_applicable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// BASE_KEY 解析状态（环境配置页输入框 + 来源徽标 + 探针结果）
+#[derive(Serialize)]
+pub struct TraeAgentKeyStatus {
+    pub manual_set: bool,
+    pub env_set: bool,
+    /// 后端落盘槽（trae_agent_base_key_auto）中的 key（仅展示参考，不在此页编辑）
+    pub auto_key: Option<String>,
+    /// 本地客户端扫描候选数：Web 版恒 0
+    pub auto_candidates: usize,
+    /// 本地 Trae 客户端 exe 是否定位成功：Web 版恒 false
+    pub exe_found: bool,
+    /// 当前生效来源：manual | env | auto | builtin | plaintext
+    pub resolved_source: String,
+    pub resolved_key_masked: String,
+    pub resolved_valid: bool,
+    pub manual_invalid: bool,
+    pub probe_result: Option<ProbeOutcome>,
+    pub guidance: Option<String>,
+}
+
+/// auto 级命中值为内置参考常量时报 "builtin"（hex 比对基于归一化裸小写形态）
+fn builtin_or_auto(normalized_hex: &str) -> &'static str {
+    use crate::api_server::trae_agent as ta;
+    if normalized_hex == ta::DEFAULT_BASE_KEY_HEX {
+        "builtin"
+    } else {
+        ta::KeySource::Auto.as_str()
+    }
+}
+
+/// 组装状态（status / probe 共用）：手动 > 环境变量 > 落盘槽 > 探针验证缓存 >
+/// 上游要求加密时内置参考 key 兜底；全部未配置 = 明文默认态。status 快路径无网络。
+pub fn trae_agent_key_status_impl(state: &AppState) -> TraeAgentKeyStatus {
+    use crate::api_server::trae_agent as ta;
+    let settings = state.settings();
+    let manual = settings
+        .trae_agent_base_key
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let manual_invalid = manual
+        .as_ref()
+        .map(|s| ta::parse_key_hex(s).is_none())
+        .unwrap_or(false);
+    let env_key = std::env::var(ta::BASE_KEY_ENV).ok();
+    let env_set = env_key.as_ref().map(|s| !s.trim().is_empty()).unwrap_or(false);
+    let auto_field = settings
+        .trae_agent_base_key_auto
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut resolved_source = "plaintext";
+    let mut resolved_valid = false;
+    let mut resolved_hex = String::new();
+    if let Some(m) = &manual {
+        if let Some(k) = ta::parse_key_hex(m) {
+            resolved_source = ta::KeySource::Manual.as_str();
+            resolved_valid = true;
+            resolved_hex = k.iter().map(|b| format!("{b:02x}")).collect();
+        }
+    }
+    if !resolved_valid {
+        if let Some(e) = &env_key {
+            if let Some(k) = ta::parse_key_hex(e) {
+                resolved_source = ta::KeySource::Env.as_str();
+                resolved_valid = true;
+                resolved_hex = k.iter().map(|b| format!("{b:02x}")).collect();
+            }
+        }
+    }
+    if !resolved_valid {
+        if let Some(a) = &auto_field {
+            if let Some(k) = ta::parse_key_hex(a) {
+                resolved_valid = true;
+                resolved_hex = k.iter().map(|b| format!("{b:02x}")).collect();
+                resolved_source = builtin_or_auto(&resolved_hex);
+            }
+        }
+    }
+    if !resolved_valid {
+        if let Some(a) = ta::auto_key_cached() {
+            if let Some(k) = ta::parse_key_hex(&a) {
+                resolved_valid = true;
+                resolved_hex = k.iter().map(|b| format!("{b:02x}")).collect();
+                resolved_source = builtin_or_auto(&resolved_hex);
+            }
+        }
+    }
+    // 传输层加密 key 瀑布末级会用内置参考 key 兜底（仅上游已确认要求加密后生效）：
+    // status 快路径读静态态对齐口径，避免「UI 报明文而传输层加密」矛盾
+    if !resolved_valid && ta::encryption_required() {
+        resolved_source = "builtin";
+        resolved_valid = true;
+        resolved_hex = ta::DEFAULT_BASE_KEY_HEX.to_string();
+    }
+
+    let guidance = if resolved_source == "plaintext" {
+        Some(format!(
+            "{}若上游要求加密，将自动使用内置参考 key 兜底。",
+            ta::BASE_KEY_GUIDANCE
+        ))
+    } else if resolved_source == "builtin" {
+        Some(
+            "上游已要求加密，正使用内置参考 key（社区公开常量）兜底，建议手动录入 BASE_KEY 或设置环境变量 TRAE_AGENT_BASE_KEY"
+                .to_string(),
+        )
+    } else {
+        None
+    };
+
+    TraeAgentKeyStatus {
+        manual_set: manual.is_some(),
+        env_set,
+        // 后端维护的落盘槽值（脏值/内置公开常量不回填）
+        auto_key: auto_field.filter(|s| {
+            ta::parse_key_hex(s).is_some()
+                && !s.trim().eq_ignore_ascii_case(ta::DEFAULT_BASE_KEY_HEX)
+        }),
+        auto_candidates: 0,
+        exe_found: false,
+        resolved_source: resolved_source.to_string(),
+        resolved_key_masked: ta::key_masked(&resolved_hex),
+        resolved_valid,
+        manual_invalid,
+        probe_result: None,
+        guidance,
+    }
+}
+
+/// BASE_KEY 解析状态查询（快路径，无网络）
+pub fn trae_agent_base_key_status(state: &AppState) -> TraeAgentKeyStatus {
+    trae_agent_key_status_impl(state)
+}
+
+/// 取池内首个带 JWT + uid 的 Trae 账号作为探针身份（走 vault 回填）
+fn probe_account(state: &AppState) -> Option<(String, String)> {
+    let accounts = crate::vault::load_accounts(state);
+    accounts
+        .accounts
+        .iter()
+        .find(|a| {
+            !a.jwt.trim().is_empty()
+                && a.user_id
+                    .as_deref()
+                    .map(|u| !u.trim().is_empty())
+                    .unwrap_or(false)
+        })
+        .map(|a| (a.jwt.clone(), a.user_id.clone().unwrap_or_default()))
+}
+
+/// BASE_KEY 真实性探针（有网络，零积分，经 create_agent_task 加密层校验）
+pub fn trae_agent_base_key_probe_impl(state: &AppState) -> TraeAgentKeyStatus {
+    use crate::api_server::trae_agent as ta;
+    let mut st = trae_agent_key_status_impl(state);
+    let settings = state.settings();
+    let manual = settings
+        .trae_agent_base_key
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .and_then(|s| ta::parse_key_hex(&s));
+    let env_key = std::env::var(ta::BASE_KEY_ENV)
+        .ok()
+        .and_then(|s| ta::parse_key_hex(&s));
+    let auto_field = settings
+        .trae_agent_base_key_auto
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .and_then(|s| ta::parse_key_hex(&s));
+    let cached = ta::auto_key_cached().and_then(|s| ta::parse_key_hex(&s));
+    let explicit = manual.or(env_key).or(auto_field).or(cached);
+
+    let key = match explicit {
+        Some(k) => k,
+        None => {
+            // 无任何显式 key：明文默认态探针不适用；上游已要求加密时探内置参考 key
+            if !ta::encryption_required() {
+                let msg = if st.manual_invalid {
+                    "手动录入格式非法，已回退下一级；无其余可用来源，当前走明文通道，无需探针。修正录入或配置有效 key 后可再探针验证加密通道".to_string()
+                } else {
+                    "当前为明文通道（未配置 BASE_KEY），无需探针。配置 key 后可再探针验证加密通道".to_string()
+                };
+                st.probe_result = Some(ProbeOutcome {
+                    ok: false,
+                    not_applicable: true,
+                    message: Some(msg),
+                });
+                return st;
+            }
+            match ta::parse_key_hex(ta::DEFAULT_BASE_KEY_HEX) {
+                Some(k) => k,
+                None => {
+                    st.probe_result = Some(ProbeOutcome {
+                        ok: false,
+                        not_applicable: false,
+                        message: Some("内置参考 key 解析失败".to_string()),
+                    });
+                    return st;
+                }
+            }
+        }
+    };
+
+    let Some((jwt, uid)) = probe_account(state) else {
+        st.probe_result = Some(ProbeOutcome {
+            ok: false,
+            not_applicable: false,
+            message: Some("池内暂无 Trae 账号，无法探针（先导入账号）".to_string()),
+        });
+        return st;
+    };
+    let device_id = crate::commands::accounts::derive_device(&uid).device_id;
+    let machine_id = crate::api_server::pool::seeded_hex(64, &uid, "mach");
+    let res = ta::probe_key(&jwt, &uid, &device_id, &machine_id, &key);
+    let key_hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    if res.is_ok() {
+        ta::note_encryption_success(&key_hex);
+        if !st.resolved_valid {
+            st.resolved_source = builtin_or_auto(&key_hex).to_string();
+            st.resolved_valid = true;
+            st.resolved_key_masked = ta::key_masked(&key_hex);
+            st.guidance = None;
+        }
+        st.probe_result = Some(ProbeOutcome {
+            ok: true,
+            not_applicable: false,
+            message: None,
+        });
+    } else {
+        st.probe_result = Some(ProbeOutcome {
+            ok: false,
+            not_applicable: false,
+            message: res.err(),
+        });
+    }
+    st
+}

@@ -47,7 +47,7 @@ const JITTER_TASKS = ['trae-checkin', 'wb-checkin', 'wb-growth', 'qoder-checkin'
 const JITTER_DEFAULT = 30;
 const JITTER_MAX = 120;
 
-/** 有活动时间窗的签到任务（Qoder 0 点签到 + 10 点登录奖励、Buddy 每日活跃打卡）：
+/** 有活动时间窗的签到任务（Qoder 0 点签到 + 10 点登录奖励、Buddy 每日签到）：
  *  延迟上限收紧到 30 分钟，避免晚于活动窗口漏领 */
 const JITTER_WINDOW_TASKS = ['qoder-checkin', 'buddy-ai-checkin'];
 

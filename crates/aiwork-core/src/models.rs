@@ -169,6 +169,19 @@ pub struct Settings {
     pub notify: String,
     #[serde(default)]
     pub trae_cn_path: Option<String>,
+    /// Trae cloud_agent 通道 BASE_KEY 手动录入（issue #277，环境配置页）：
+    /// 解析优先级 手动 > 环境变量 TRAE_AGENT_BASE_KEY > 启动自动提取落盘槽 > 进程缓存；
+    /// 全部未配置走明文 JSON 通道（双模式自适应；上游要求加密时传输层以内置参考 key 兜底）。
+    /// UI「手动录入」徽标只看本字段
+    #[serde(default)]
+    pub trae_agent_base_key: Option<String>,
+    /// BASE_KEY 启动自动提取写入槽（探针验证通过后持久化；issue #277 审查修复：
+    /// 与手动录入槽分离——原实现占用 trae_agent_base_key 导致 manual_set 徽标谎报、
+    /// 环境变量被常驻遮蔽）。解析优先级 手动 > 环境变量 > 本字段 > 进程缓存；
+    /// UI「手动录入」徽标只看 trae_agent_base_key。
+    /// 旧数据兼容：已写入手动字段的存量提取值维持 manual 语义，无需迁移
+    #[serde(default)]
+    pub trae_agent_base_key_auto: Option<String>,
     /// 豆包桌面版 exe 手动路径（环境配置页持久化；app_locate doubao 档案读取）
     #[serde(default)]
     pub doubao_path: Option<String>,
@@ -228,7 +241,7 @@ pub struct Settings {
     /// WorkBuddy 每日签到随机时刻开关（默认关）
     #[serde(default)]
     pub wb_checkin_random: bool,
-    /// Buddy 国际版每日打卡随机时刻开关（默认关）
+    /// Buddy 国际版每日签到随机时刻开关（默认关）
     #[serde(default)]
     pub buddy_ai_checkin_random: bool,
     /// WorkBuddy 签到/成长多账号间隔秒（默认 3s；任务配置页可改，0 = 关闭；
@@ -238,15 +251,15 @@ pub struct Settings {
     /// Qoder 签到多账号间隔秒（默认 3s，任务配置页可改，0 = 关闭）
     #[serde(default)]
     pub qoder_checkin_gap_secs: Option<u64>,
-    // ── Buddy 国际版（buddy-ai）每日活跃打卡（移植 main f5f2cd3..61cc245） ──
-    /// buddy-ai 打卡调度开关（默认关——国际档显式开启制，与 buddy_ai_enabled 独立；
-    /// BuddyAI 页打卡卡可开）
+    // ── Buddy 国际版（buddy-ai）每日签到（移植 main f5f2cd3..61cc245） ──
+    /// buddy-ai 签到调度开关（默认关——国际档显式开启制，与 buddy_ai_enabled 独立；
+    /// BuddyAI 页签到卡可开）
     #[serde(default)]
     pub buddy_ai_checkin_enabled: bool,
-    /// buddy-ai 打卡调度触发时刻 HH:MM（默认 09:20，对齐外部项目口径）
+    /// buddy-ai 签到调度触发时刻 HH:MM（默认 09:20，对齐外部项目口径）
     #[serde(default = "default_buddy_ai_checkin_hhmm")]
     pub buddy_ai_checkin_hhmm: String,
-    /// buddy-ai 打卡多账号间隔秒（默认 3s，0 = 关闭；复用 effective_checkin_gap）
+    /// buddy-ai 签到多账号间隔秒（默认 3s，0 = 关闭；复用 effective_checkin_gap）
     #[serde(default)]
     pub buddy_ai_checkin_gap_secs: Option<u64>,
     // ── Buddy 国际版定时同步/续期（对齐国内任务配置口径） ──
@@ -274,7 +287,7 @@ pub struct Settings {
     /// buddy-ai 模型目录每日同步开关（默认开；直连拉取，无账号静默跳过）
     #[serde(default = "default_true")]
     pub buddy_ai_catalog_sync_enabled: bool,
-    /// buddy-ai 凭证兜底续期触发时刻 HH:MM（默认 10:35，错峰打卡 09:20）
+    /// buddy-ai 凭证兜底续期触发时刻 HH:MM（默认 10:35，错峰签到 09:20）
     #[serde(default = "default_buddy_ai_renew_hhmm")]
     pub buddy_ai_renew_hhmm: String,
     /// buddy-ai 模型目录同步触发时刻 HH:MM（默认 05:55；资源调度页可改）
@@ -345,7 +358,7 @@ pub fn effective_checkin_gap(v: Option<u64>) -> u64 {
     v.unwrap_or_else(default_checkin_gap_secs).min(600)
 }
 
-/// buddy-ai 打卡调度默认 09:20（对齐外部项目 scheduler 口径）
+/// buddy-ai 签到调度默认 09:20（对齐外部项目 scheduler 口径）
 fn default_buddy_ai_checkin_hhmm() -> String {
     "09:20".into()
 }
@@ -361,11 +374,11 @@ fn default_credits_sync_hours() -> String {
 fn default_credits_sync_days() -> String {
     "1".into()
 }
-/// buddy-ai 凭证兜底续期默认 10:35（错峰打卡 09:20 / wb-renew 10:30）
+/// buddy-ai 凭证兜底续期默认 10:35（错峰签到 09:20 / wb-renew 10:30）
 fn default_buddy_ai_renew_hhmm() -> String {
     "10:35".into()
 }
-/// buddy-ai 模型目录同步默认 05:55（错峰 wb-catalog 05:45 / qoder 05:50 / 打卡 09:20）
+/// buddy-ai 模型目录同步默认 05:55（错峰 wb-catalog 05:45 / qoder 05:50 / 签到 09:20）
 fn default_buddy_ai_catalog_sync_hhmm() -> String {
     "05:55".into()
 }

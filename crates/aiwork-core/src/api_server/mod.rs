@@ -22,6 +22,8 @@ pub mod runtime;
 pub mod server;
 pub mod sse;
 pub mod status_page;
+pub mod trae_agent;
+pub mod trae_images;
 pub mod trae_reconcile;
 pub mod unified_catalog;
 pub mod usage;
@@ -43,9 +45,9 @@ pub use api_logger::{ApiLogRecentResult, ApiLogger};
 pub use pool::ApiPool;
 
 /// SOLO 上游常量
-/// llm_utils_chat 使用 trae-api-cn.mchost.guru（通用积分 product_id 208）
+/// cloud_agent（create_agent_task）端点与版本常量见 trae_agent 模块（issue #277）：
+/// 旧 llm_utils_chat 端点已随上游通道升级废弃（4011/429 端点级限制）
 pub const AGENT_HOST: &str = "https://trae-api-cn.mchost.guru";
-pub const EP_LLM_CHAT: &str = "/api/agent/v3/llm_utils_chat";
 pub const APP_ID: &str = "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8";
 /// 旧 SOLO 线身份（灰度对照组，保持改动前的线上表现）
 pub const LEGACY_IDE_VERSION: &str = "0.1.50";
@@ -296,6 +298,12 @@ pub struct ApiSharedState {
     /// 入参 user_id，内部走 refresh_jwt_impl 全防护链路强制刷新并持久化。
     /// None（单测/降级构造）时 401 维持原「note_error + 换号」语义
     pub trae_jwt_refresh: Option<std::sync::Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>>,
+    /// WB 网关 401 升级置位回调（issue #298 P2；网关层无 AppState 引用，由启动方注入，
+    /// 对齐 trae_jwt_refresh/codearts_identity 注入模式）：入参 (acct_id, reason)。
+    /// 同一账号连续 401 且同池交叉判定命中（判定细节见 wb_route::note_wb_chat_401）
+    /// 时调用——内部走 wb_common::mark_needs_relogin（落库 + 告警），
+    /// 让看板徽标与网关取号剔除即时生效。None（单测/未注入）时只计数不置位
+    pub wb_mark_needs_relogin: Option<std::sync::Arc<dyn Fn(&str, &str) + Send + Sync>>,
     /// 跨池回退日志节流表（model|reason → 最近落盘 Unix 秒）：
     /// 上游 504 期间回退逐请求发生，未节流会让 app.log 被同一行刷爆并产生
     /// 每请求一次同步文件 IO（审查修复）
@@ -374,6 +382,7 @@ pub(crate) fn test_shared_state(data_dir: std::path::PathBuf) -> ApiSharedState 
         buddy_ai_probe_ts_ms: std::sync::atomic::AtomicI64::new(-1),
         buddy_ai_probe_ok: std::sync::atomic::AtomicI64::new(-1),
         trae_jwt_refresh: None,
+        wb_mark_needs_relogin: None,
         fallback_log_at: Mutex::new(std::collections::HashMap::new()),
     }
 }
@@ -965,7 +974,46 @@ pub fn is_paid_restricted_error(text: &str) -> bool {
         || lower.contains("套餐不支持")
 }
 
-/// 按 HTTP 状态码 + body 判定错误类别
+/// cloud_agent（create_agent_task，issue #277）请求级错误短语：加密层/模板层
+/// 拒绝与账号质量无关——错误 key（crypto decrypt failed / base64 decode failed）、
+/// agent_version 非法（8000001 no user input prompt template）、不支持的 agent
+/// （5100000）均不应冷却账号。代码取带引号的 JSON 键精确形态，且命中后检查
+/// 紧邻后继字符不是 0-9（审查修复 E）：contains 子串会把 80000010 等更长码
+/// 误判成 8000001，后继是数字说明命中的是更长码的一部分，跳过继续向后找
+pub fn is_agent_v3_request_level_error(body: &str) -> bool {
+    let lower = body.to_lowercase();
+    let code_hit = |key: &str| -> bool {
+        // 审查修复（L，2026-12-24）：补字符串值形态 `"code":"8000001"`——上游
+        // 以字符串返回 code 时免冷却判定不应退化
+        for form in [
+            format!("\"code\":{key}"),
+            format!("\"code\": {key}"),
+            format!("\"code\":\"{key}\""),
+        ] {
+            let mut from = 0usize;
+            while let Some(rel) = lower[from..].find(&form) {
+                let after = from + rel + form.len();
+                match lower[after..].chars().next() {
+                    Some(c) if c.is_ascii_digit() => from = after,
+                    _ => return true,
+                }
+            }
+        }
+        false
+    };
+    (lower.contains("crypto") && lower.contains("decrypt"))
+        || lower.contains("base64 decode failed")
+        || lower.contains("no user input prompt template")
+        || lower.contains("unsupported agent")
+        || code_hit("8000001")
+        || code_hit("5100000")
+}
+
+/// 按 HTTP 状态码 + body 判定错误类别。
+/// 注意（审查修复 2026-12-24 C）：agent-v3 请求级错误判定**已移出本函数**——
+/// "unsupported agent" 等通用短语此前无差别作用于全部上游，wb 等其它池的账号
+/// 级错误命中短语会被误判 ErrKind::None 不冷却、坏账号持续调度。Trae
+/// cloud_agent 通道错误分类走 `classify_trae_error`（显式前置 agent-v3 检查）
 pub fn classify_error(status: u16, body: &str) -> ErrKind {
     // 4001：模型问题非账号问题，不冷却账号
     if is_model_config_mismatch(body) {
@@ -978,7 +1026,7 @@ pub fn classify_error(status: u16, body: &str) -> ErrKind {
     // 11140 账号级风控（issue #136 反馈）：账号被上游限制使用 → Forbidden
     // 禁用为内存态，无手动启用入口——申诉处理后重启应用或重新登录账号即随
     // 池快照重建恢复调度；优先于状态码口径，该错误以 HTTP 400 形态到达时
-    // 默认 400 → Client 仅短冷却，账号会被持续调度每请求必败（port main 2fe9396）
+    // 默认 400 → Client 仅短冷却，账号会被持续调度每请求必败
     if retry::is_account_restricted_error(body) {
         return ErrKind::Forbidden;
     }
@@ -1013,6 +1061,20 @@ pub fn classify_error(status: u16, body: &str) -> ErrKind {
     }
 }
 
+/// Trae cloud_agent 通道专用错误分类（issue #277，审查修复 2026-12-24 C）：
+/// 先显式识别 agent-v3 请求级错误（加密层/key/模板/agent 形态问题，不冷却账号）
+/// 再走通用 `classify_error`。原 agent_v3 检查内嵌在通用 classify_error 中，
+/// "unsupported agent" 等通用短语会让其它池（wb_route 等）的账号级错误被判
+/// ErrKind::None 不冷却、坏账号持续调度——现仅 Trae 池错误分类点调用本函数
+/// （routes.rs 流式/聚合两处 SwitchKey 分支）
+pub fn classify_trae_error(status: u16, body: &str) -> ErrKind {
+    if is_agent_v3_request_level_error(body) {
+        return ErrKind::None;
+    }
+    classify_error(status, body)
+}
+
+
 /// 按 SOLO 业务错误码 + message 判定错误类别（流内 error 事件）
 pub fn classify_solo_error(code: i64, msg: &str) -> ErrKind {
     let msg_lower = msg.to_lowercase();
@@ -1038,6 +1100,15 @@ pub fn classify_solo_error(code: i64, msg: &str) -> ErrKind {
         || msg_lower.contains("plan quota")
     {
         return ErrKind::PlanLimit;
+    }
+    // cloud_agent 请求级错误（issue #277）：8000001 prompt 渲染失败（agent_version
+    // 非法等）、5100000 不支持的 agent——均为请求构造问题非账号问题，不冷却不换号
+    if code == 8000001
+        || code == 5100000
+        || msg_lower.contains("no user input prompt template")
+        || msg_lower.contains("unsupported agent")
+    {
+        return ErrKind::None;
     }
     // 4001: 模型配置不存在（model config is empty）→ 不冷却账号，是模型问题非账号问题
     if code == 4001 || msg_lower.contains("model config is empty") {
@@ -1421,6 +1492,7 @@ mod inflight_tests {
             wb_probe_ts_ms: std::sync::atomic::AtomicI64::new(-1),
             wb_probe_ok: std::sync::atomic::AtomicI64::new(-1),
             trae_jwt_refresh: None,
+            wb_mark_needs_relogin: None,
         };
         {
             let _g = state.inflight_guard();
@@ -1615,5 +1687,47 @@ mod transport_cut_kind_tests {
             .pseudo_ttft_fallback_secs
             .store(0, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(state.ttft_fallback_secs(), 0);
+    }
+}
+
+#[cfg(test)]
+mod agent_v3_request_level_tests {
+    use super::*;
+
+    /// issue #277：cloud_agent 请求级错误——key/模板/agent 形态问题不冷却账号
+    #[test]
+    fn t01_request_level_errors_none_kind() {
+        assert_eq!(classify_trae_error(400, "crypto decrypt failed"), ErrKind::None);
+        assert_eq!(
+            classify_trae_error(400, "{\"error\":\"base64 decode failed\"}"),
+            ErrKind::None
+        );
+        assert_eq!(
+            classify_solo_error(
+                8000001,
+                "no user input prompt template found for agent type: solo_agent",
+            ),
+            ErrKind::None
+        );
+        assert_eq!(classify_solo_error(5100000, "unsupported agent type"), ErrKind::None);
+        assert!(is_agent_v3_request_level_error("\"code\":8000001"));
+        assert!(!is_agent_v3_request_level_error("\"code\":18000001"));
+        assert!(!is_agent_v3_request_level_error("\"code\":80000010"));
+        assert!(!is_agent_v3_request_level_error("\"code\": 18000001"));
+        assert!(!is_agent_v3_request_level_error("\"code\":51000001"));
+        assert!(is_agent_v3_request_level_error(
+            "{\"code\":8000001,\"message\":\"no user input\"}"
+        ));
+        assert!(is_agent_v3_request_level_error("\"code\":8000001"));
+        assert!(is_agent_v3_request_level_error("\"code\": 8000001"));
+        assert!(is_agent_v3_request_level_error("\"code\":5100000"));
+        assert!(is_agent_v3_request_level_error("\"code\":\"8000001\""));
+        assert!(!is_agent_v3_request_level_error("\"code\":\"18000001\""));
+        assert_eq!(classify_error(401, "unauthorized"), ErrKind::SessionDead);
+        assert_eq!(classify_solo_error(4054, "模型请求失败"), ErrKind::SoftRate);
+        assert_eq!(classify_error(400, "unsupported agent"), ErrKind::Client);
+        assert_eq!(classify_error(400, "crypto decrypt failed"), ErrKind::Client);
+        assert_eq!(classify_trae_error(400, "unsupported agent"), ErrKind::None);
+        assert_eq!(classify_trae_error(401, "unauthorized"), ErrKind::SessionDead);
     }
 }

@@ -72,6 +72,7 @@ import type {
   RetryBudgets,
   ModelCooldownSnapshot,
   TagView,
+  TraeAgentKeyStatus,
   TraeExpiredEntsResult,
   TraeLongContextView,
   TraeModelMeta,
@@ -199,7 +200,7 @@ const RT_EVENT_NAMES = [
   'wb-checkin-progress',
   'wb-oauth-progress',
   'wb-oauth-done',
-  // Buddy 国际版（buddy_ai.rs：OAuth 扫码进度 + 每日活跃打卡进度）
+  // Buddy 国际版（buddy_ai.rs：OAuth 扫码进度 + 每日签到进度）
   'buddy-ai-oauth-progress',
   'buddy-ai-oauth-done',
   'buddy-ai-checkin-progress',
@@ -518,6 +519,10 @@ export const api = {
     logsClear: (logType: string) => invoke<number>('logs_clear', { logType }),
     /** 待取启动通知（一次性；后端启动期消息如分组统一迁移结果，拉取后即清） */
     startupNoticeTake: () => invoke<string | null>('startup_notice_take'),
+    /** issue #277：Trae cloud_agent BASE_KEY 解析状态（快路径，无网络） */
+    traeAgentKeyStatus: () => invoke<TraeAgentKeyStatus>('trae_agent_base_key_status'),
+    /** issue #277：BASE_KEY 真实性探针（零积分，经 create_agent_task 加密层校验） */
+    traeAgentKeyProbe: () => invoke<TraeAgentKeyStatus>('trae_agent_base_key_probe'),
     settingsGet: () => invoke<Settings>('settings_get'),
     settingsSet: (patch: Partial<Settings>) => invoke('settings_set', { patch }),
   },
@@ -987,9 +992,9 @@ export const api = {
     accountRemove: (userId: string) => invoke('buddy_ai_account_remove', { userId }),
     /** 凭证续期（R-2a 实测端点，rt 轮换回写；失败按暂态不标 needs_relogin） */
     refreshToken: (userId: string) => invoke<string>('buddy_ai_refresh_token', { userId }),
-    /** 每日活跃打卡（手动触发；进度经 buddy-ai-checkin-progress NDJSON 推送） */
+    /** 每日签到（手动触发；进度经 buddy-ai-checkin-progress NDJSON 推送） */
     checkinStart: () => invoke<void>('buddy_ai_checkin_start'),
-    /** 打卡结果按日查询（近 N 天，默认 30；概述趋势/签到日历共用） */
+    /** 签到结果按日查询（近 N 天，默认 30；概述趋势/签到日历共用） */
     checkinResults: (days?: number) =>
       invoke<WbCheckinRecord[]>('buddy_ai_checkin_results', { days: days ?? null }),
     /** 编辑账号（昵称/备注/分组；P3 对齐 workbuddy_account_save） */
@@ -1000,7 +1005,7 @@ export const api = {
         note: patch.note ?? null,
         groupId: patch.group_id ?? null,
       }),
-    /** 账号启停（停用即退出打卡花名册与网关取号） */
+    /** 账号启停（停用即退出签到花名册与网关取号） */
     accountToggle: (userId: string, disabled: boolean) =>
       invoke<void>('buddy_ai_account_toggle', { userId, disabled }),
     /** 官网请求流水（P9：get-user-request-usage 分页，credit/model/client/requestTime/inputTrunc） */

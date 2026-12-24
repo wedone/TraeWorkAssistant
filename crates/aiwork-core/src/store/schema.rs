@@ -345,7 +345,7 @@ const DDL: &[&str] = &[
         explicit   INTEGER NOT NULL DEFAULT 0,
         updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
     )",
-    // buddy-ai 每日活跃打卡结果（P2 对齐国内 wb_checkin_results：日期趋势/日历/结果列表数据源）
+    // buddy-ai 每日签到结果（P2 对齐国内 wb_checkin_results：日期趋势/日历/结果列表数据源）
     "CREATE TABLE IF NOT EXISTS buddy_ai_checkin_results (
         id      INTEGER PRIMARY KEY AUTOINCREMENT,
         date    TEXT NOT NULL DEFAULT '',
@@ -357,7 +357,7 @@ const DDL: &[&str] = &[
         reward  REAL
     )",
     // P8：buddy-ai 每日积分快照（同日覆盖 + 365 天裁剪；镜像 wb_credits_history，
-    // 积分看板趋势曲线数据源——打卡回写与手动同步双挂点保证有数据的天不缺格）
+    // 积分看板趋势曲线数据源——签到回写与手动同步双挂点保证有数据的天不缺格）
     "CREATE TABLE IF NOT EXISTS buddy_ai_credits_history (
         date          TEXT PRIMARY KEY,
         ts            INTEGER NOT NULL DEFAULT 0,

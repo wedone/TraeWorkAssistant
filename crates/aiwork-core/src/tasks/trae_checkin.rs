@@ -110,6 +110,8 @@ fn http_post(
         }
         Err(ureq::Error::Status(code, resp)) => {
             let raw = resp.into_string().unwrap_or_default();
+            // 需求（2026-12-24）：非正确处理返回的响应详细信息落 app.log
+            crate::fs_utils::log_upstream_response_detail(&format!("trae_checkin POST {url}"), code, &raw);
             let parsed = serde_json::from_str(&raw).ok();
             (code as i32, parsed, raw)
         }
@@ -919,7 +921,7 @@ pub fn run_round(
 
     // 签到结果按日落库（checkin_results 表，活动档期日历/趋势图数据源）：
     // 调度器（scheduler "trae-checkin"）与 CLI（--task-run checkin）直调本函数，
-    // 此前不落库导致「活动档期日历」无打卡标记；UI 路径（run_checkin_worker）
+    // 此前不落库导致「活动档期日历」无签到标记；UI 路径（run_checkin_worker）
     // 在重试轮合并后另行落库，同 uid 同日以最后一次为准，双写幂等无冲突
     let entries: Vec<(String, String, String)> = outcome
         .statuses

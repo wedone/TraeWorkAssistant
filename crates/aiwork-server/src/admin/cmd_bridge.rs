@@ -301,6 +301,9 @@ pub fn dispatch(admin: &AdminState, name: &str, args: Value) -> Result<Value, St
         }
         "settings_get" => to_json(misc::settings_get(state)),
         "startup_notice_take" => to_json(misc::startup_notice_take(state)),
+        // Trae cloud_agent BASE_KEY：状态快路径（无网络）/ 零积分探针验证
+        "trae_agent_base_key_status" => to_json(misc::trae_agent_base_key_status(state)),
+        "trae_agent_base_key_probe" => to_json(misc::trae_agent_base_key_probe_impl(state)),
         "settings_set" => {
             // patch = body.patch（存在时）或整个 body
             let patch = args
@@ -842,7 +845,7 @@ pub fn dispatch(admin: &AdminState, name: &str, args: Value) -> Result<Value, St
             workbuddy::buddy_ai_refresh_token(state, user_id).and_then(to_json)
         }
         "buddy_ai_checkin_start" => {
-            // 打卡轮次互斥 + 工作线程模式，立即返回；进度经 "buddy-ai-checkin-progress" NDJSON 广播
+            // 签到轮次互斥 + 工作线程模式，立即返回；进度经 "buddy-ai-checkin-progress" NDJSON 广播
             let events = admin.events.clone();
             let emit: workbuddy::BuddyAiCheckinEmitter =
                 Arc::new(move |name: &str, payload: serde_json::Value| {

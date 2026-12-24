@@ -2784,7 +2784,7 @@ pub fn wb_checkin_results_save(s: &Store, root: &Value) -> Result<(), String> {
     })
 }
 
-// ── buddy-ai 每日活跃打卡结果（P2 对齐 wb_checkin_results；镜像同构；
+// ── buddy-ai 每日签到结果（P2 对齐 wb_checkin_results；镜像同构；
 // 移植 main f5f2cd3..61cc245）───────────────────────────────────────────────
 
 /// 读回 {results: [...]}（按 id 升序 = 原追加序）
@@ -2879,7 +2879,7 @@ pub fn buddy_ai_credits_history_load(s: &Store) -> Value {
     json!({ "snapshots": rows })
 }
 
-/// 同日覆盖 UPSERT（打卡回写/手动同步双挂点调用，当日多账号回写自然收敛为最终态）
+/// 同日覆盖 UPSERT（签到回写/手动同步双挂点调用，当日多账号回写自然收敛为最终态）
 pub fn buddy_ai_credits_history_upsert(s: &Store, snap: &Value) -> Result<(), String> {
     let date = snap.get("date").and_then(Value::as_str).unwrap_or("").to_string();
     if date.is_empty() {

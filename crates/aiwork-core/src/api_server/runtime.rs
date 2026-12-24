@@ -609,6 +609,22 @@ pub fn build_shared(state: &AppState) -> Arc<ApiSharedState> {
             })
                 as std::sync::Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>)
         },
+        // WB 网关连续 401 升级置位回调（issue #298 P2）：连续 401 + 同池新近成功样本
+        // → 凭证已死判定，经 wb_common::mark_needs_relogin 落库并刷新看板/取号剔除。
+        // 线程化对齐 trae_jwt_refresh 回调惯例——钩子在取号路径同步调用，落库/热重载
+        // 不得阻塞网关线程
+        wb_mark_needs_relogin: {
+            let st = state.clone();
+            Some(std::sync::Arc::new(move |acct_id: &str, reason: &str| {
+                let st = st.clone();
+                let acct_id = acct_id.to_string();
+                let reason = reason.to_string();
+                std::thread::spawn(move || {
+                    crate::tasks::wb_common::mark_needs_relogin(&st, &acct_id, &reason);
+                });
+            })
+                as std::sync::Arc<dyn Fn(&str, &str) + Send + Sync>)
+        },
         fallback_log_at: Mutex::new(std::collections::HashMap::new()),
     });
 
