@@ -62,9 +62,13 @@ fn snapshot_stamp(path: &Path) -> Option<std::time::SystemTime> {
 /// 拿到对方键 → 再写自己的，互不吞键。复用 docker 既有 CrossProcLock（Windows
 /// 命名互斥体 / 非 Windows flock，docker 容器多进程部署同样需要），锁名
 /// `Global\AIWorkAssistant.vault.save.{data_dir哈希前16}`
+/// 等待 30s（issue #316 P2，对齐上游 with_open）：写互斥是四池共用的全局单锁，
+/// 高频池密集续期/落库时 10s 等待不够（CodeArts 每小时续期竞锁失败会引发
+/// 「内存新/磁盘旧」分叉 → 下一轮 1806 误标）；续期链路另配退避重试兜底
+/// （save_token_with_retry）。
 fn vault_write_lock(data_dir: &Path) -> Result<crate::tasks::qoder_common::CrossProcLock, String> {
     let (guard, fail) =
-        crate::tasks::qoder_common::CrossProcLock::try_acquire_ns(data_dir, "vault", "save", 10_000);
+        crate::tasks::qoder_common::CrossProcLock::try_acquire_ns(data_dir, "vault", "save", 30_000);
     match guard {
         Some(g) => Ok(g),
         None => Err(format!(

@@ -118,18 +118,6 @@ impl WbView {
         }
     }
 
-    /// 家族账号×模型冷却表视图（issue #206：429/SoftRate 记 (uid, model) 对，
-    /// 不钉账号级 until；CN/Intl 独立实例同 §4.2）
-    pub fn route_account_model_cooldowns(
-        &self,
-    ) -> &Mutex<std::collections::HashMap<(String, String), i64>> {
-        if self.buddy_ai {
-            &self.state.buddy_ai_account_model_cooldowns
-        } else {
-            &self.state.wb_account_model_cooldowns
-        }
-    }
-
     /// 池标签（请求日志 pool 列 + Key 白名单约束作用域）
     pub fn pool_label(&self) -> &'static str {
         if self.buddy_ai { "buddy-ai" } else { "buddy" }
@@ -273,56 +261,6 @@ pub(crate) fn note_model_failure_ex(state: &WbView, model: &str, msg: Option<&st
     map.insert(model.to_string(), (until, fails));
 }
 
-// ==================== 账号×模型维度冷却（issue #206） ====================
-
-/// 账号×模型冷却钳制下限（60s）与上限（7 天，防异常远期值钉死配对）
-const AM_COOLDOWN_MIN_SECS: i64 = 60;
-const AM_COOLDOWN_MAX_SECS: i64 = 7 * 24 * 3600;
-
-/// 记录一次账号×模型维度冷却（issue #206）：429（SoftRate）上游实为模型维度
-/// 限流——只记 (uid, model) 对的冷却截止，不写账号级 until（否则一个模型被限
-/// → 全池进冷却 → 其他模型 503 no healthy account）。
-/// 值钳制 [now+60s, now+7d]，且取与既有值的较大者防缩短。
-pub(crate) fn note_account_model_cooldown(state: &WbView, uid: &str, model: &str, until: i64) {
-    let now = now_ts();
-    let until = until.clamp(now + AM_COOLDOWN_MIN_SECS, now + AM_COOLDOWN_MAX_SECS);
-    let mut map = safe_lock(&state.route_account_model_cooldowns());
-    let entry = map
-        .entry((uid.to_string(), model.to_string()))
-        .or_insert(until);
-    if until > *entry {
-        *entry = until;
-    }
-}
-
-/// 指定账号×模型的冷却剩余秒数（None = 未冷却/已过期）
-pub(crate) fn account_model_cooling_remaining(
-    state: &WbView,
-    uid: &str,
-    model: &str,
-) -> Option<i64> {
-    let map = safe_lock(&state.route_account_model_cooldowns());
-    let until = *map.get(&(uid.to_string(), model.to_string()))?;
-    let now = now_ts();
-    if until > now {
-        Some(until - now)
-    } else {
-        None
-    }
-}
-
-/// 成功请求后清除账号×模型冷却对（与 clear_model_failure 同触发点）
-pub(crate) fn clear_account_model_cooldown(state: &WbView, uid: &str, model: &str) {
-    safe_lock(&state.route_account_model_cooldowns())
-        .remove(&(uid.to_string(), model.to_string()));
-}
-
-/// 清空指定账号的全部账号×模型冷却（账号级禁用/凭证失效等场景调用）
-pub(crate) fn clear_account_model_cooldowns_for(state: &WbView, uid: &str) {
-    let mut map = safe_lock(&state.route_account_model_cooldowns());
-    map.retain(|k, _| k.0 != uid);
-}
-
 /// 从限额文案解析精确恢复时刻（agent2api parse_quota_reset_at 同源语义）：
 /// 命中 `UTC+8` 字面量后向前扫描 `YYYY-MM-DD HH:MM:SS`（按 UTC+8 解释为 Unix 秒）。
 /// 零正则依赖（项目约定）；有效性钳制：必须在未来且 ≤7 天——上游改措辞/时区
@@ -425,6 +363,20 @@ pub(crate) fn parse_account_unfreeze_at(msg: &str) -> Option<i64> {
     }
     parse_relative_unfreeze_secs(msg).map(|secs| now_ts() + secs)
 }
+
+/// HTTP `Retry-After`（秒）→ 绝对解冻时刻。
+///
+/// 方案 §3.2：有效区间 `[now+1s, now+7d]`，异常值应**落回 kind 默认时长**
+/// （SoftRate=60s），而不是被 `note_model_error` 钳到边界——否则
+/// `Retry-After: 1209600` 会形成 7 天冷却、`Retry-After: 0` 只冷却约 1 秒。
+/// body 侧解析（`parse_quota_reset_at` / 相对秒）已自带未来且 ≤7 天的校验，
+/// 需要过滤的只有这个裸秒值。
+pub(crate) fn retry_after_unfreeze(secs: Option<u64>) -> Option<i64> {
+    const MAX_SECS: u64 = 7 * 24 * 3600;
+    secs.filter(|s| *s > 0 && *s <= MAX_SECS)
+        .map(|s| now_ts() + s as i64)
+}
+
 
 /// 相对秒形态解析（零正则，项目约定）：
 /// - 中文锚点「秒后」「s后」：数字在锚点前（允许一个空格），如「30秒后重试」「45s后恢复」；
@@ -553,32 +505,15 @@ pub(crate) fn note_wb_error(
         return;
     }
     if kind == ErrKind::SoftRate {
-        // issue #206：解冻时刻解析（复用账号级解析逻辑）→ Retry-After → 固定时长
-        // Retry-After 先钳到账号×模型冷却上限再相加：超大（甚至恶意）头值直接
-        // now + s 会溢出 i64（debug 构建 panic / release 回绕变负），反而把解冻
-        // 时刻钉到过去立即"解冻"（审查修复：防超大 Retry-After 溢出）
+        // issue #206：解冻优先级 上游文案解析 > Retry-After（有效区间 [1s, 7d]）>
+        // 固定时长兜底。冷却记入池内持久化表：只锁 (uid, model)，不写账号级
+        // until、不写整池模型表（防回归 issue #159），且重启后仍生效；窗口明细
+        // 由 note_model_error 统一落 app.log。
         let unfreeze = parse_account_unfreeze_at(upstream_msg.unwrap_or(""))
-            .or_else(|| {
-                retry_after_secs.map(|s| {
-                    let s = s.min(AM_COOLDOWN_MAX_SECS as u64).max(1);
-                    now_ts() + s as i64
-                })
-            })
-            .unwrap_or_else(|| now_ts() + kind.cooldown_duration().as_secs() as i64);
-        note_account_model_cooldown(state, uid, model, unfreeze);
+            .or_else(|| retry_after_unfreeze(retry_after_secs));
+        state.route_pool().note_model_error(uid, model, kind, unfreeze);
         // 有意不进 note_error_until → 不计 e.failures（审查确认的取舍）：429 是
-        // 模型维度限流而非账号质量问题，成功率因子（weighted_score）不应惩罚账号；
-        // 补 F-80 风格观测行（审查问题 3）：账号级冷却不再落 account cooldown 日志，
-        // 429 限流事件须可从 app.log 回答「该账号对该模型为何不可用/何时解冻」
-        state.logger.log_sched_event(&format!(
-            "account cooldown: pool={} acct-model uid={} model={} kind=soft_rate \
-             action=am_cooldown secs={} until={}",
-            state.pool_label(),
-            uid,
-            model,
-            unfreeze - now_ts(),
-            unfreeze,
-        ));
+        // 模型维度限流而非账号质量问题，成功率因子（weighted_score）不应惩罚账号
         return;
     }
     // 其余类别维持既有账本：账号级 note_error_until（含熔断/禁用/硬冷却）
@@ -591,7 +526,8 @@ pub(crate) fn note_wb_error(
     if kind.unbinds_sticky() {
         state.route_sticky().unbind_uid(uid);
         // 硬冷却/禁用类：账号整体不可用，连带清其全部账号×模型冷却对
-        clear_account_model_cooldowns_for(state, uid);
+        //（内存 + 持久化行），避免残留行继续污染账号页冷却展示
+        state.route_pool().clear_model_errors_for(uid);
     }
 }
 
@@ -1299,7 +1235,6 @@ fn race_first_byte(
     let body = converted.to_vec();
     // issue #206：对冲取号同样按账号×模型冷却过滤（模型名随闭包捕获）
     let model2 = model.to_string();
-    let view2 = state.clone();
     // 对冲闭包 move 捕获（同 body 取快照）：conv_id 随闭包存续
     let conv_id2 = conv_id.to_string();
     // 审查修复（L2）：捕获对冲账号 uid（仅建连成功 = 对冲实际发起时记录）——
@@ -1307,12 +1242,12 @@ fn race_first_byte(
     let hedge_uid_cell = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
     let hedge_uid_slot = hedge_uid_cell.clone();
     let spawn_backup = move || -> Option<(Box<dyn Read + Send>, HedgeLease)> {
-        let (picked2, ev) = state2.route_pool().pick_excluding_constrained_ev_matching(
+        let (picked2, ev) = state2.route_pool().pick_excluding_constrained_for_model(
             &tried2,
             allowed2.as_ref(),
             dedicated2.as_deref(),
             false,
-            &|uid| account_model_cooling_remaining(&view2, uid, &model2).is_none(),
+            Some(&model2),
         )?;
         // F-77⑤ 可观测：对冲取号同样记录 busy 让位/降级事件
         if let Some(ev) = ev {
@@ -1328,6 +1263,7 @@ fn race_first_byte(
             domain: picked2.domain.clone(),
             enterprise_id: picked2.enterprise_id.clone(),
             global_region: picked2.global_region,
+            proxy_url: picked2.proxy_url.clone(),
         };
         // H3 审查修复：body 是主账号 prepared 形态，prompt_cache_key 由主账号
         // uid 派生——对冲账号直接复用会把主账号的缓存键带上游（跨账号前缀
@@ -1481,7 +1417,7 @@ pub(crate) fn budget_retry_round(
     }
     let mut kept = HashSet::new();
     for uid in tried.iter() {
-        if account_model_cooling_remaining(state, uid, model).is_some() {
+        if state.route_pool().model_cooldown_remaining(uid, model).is_some() {
             kept.insert(uid.clone());
         }
     }
@@ -1492,6 +1428,18 @@ pub(crate) fn budget_retry_round(
     } else {
         None
     }
+}
+
+
+/// 模型冷却 429 标记解析（PR #309 复审补齐）：聚合内核 Json 出口以
+/// `model_cooldown {rem}: {detail}` 前缀标记模型冷却终局，wb_aggregate_chat
+/// 据此返回 429 + Retry-After（rem = 池内该模型最大剩余冷却秒）。其余错误
+/// 消息返回 None，维持「upstream NNN」透传 / 503 降级既有口径。
+fn parse_model_cooldown_err(msg: &str) -> Option<(i64, &str)> {
+    let rest = msg.strip_prefix("model_cooldown ")?;
+    let (rem, detail) = rest.split_once(':')?;
+    let rem = rem.trim().parse::<i64>().ok()?;
+    Some((rem, detail.trim_start()))
 }
 
 // ==================== 伪流式 SSE 帧合成（issue #213 §4.4） ====================
@@ -1562,8 +1510,8 @@ fn send_raw(tx: &SseTx, frame: &str) -> bool {
 /// Anthropic 合成收口、Responses 复用 responses_object 骨架，与 run_wb_stream
 /// 耗尽收尾同一出口）；文案对齐 main：帧 code 保持字符串 no_healthy_account，
 /// message 为 exhaust/fatal 文案
-fn send_pseudo_exhaust_frame(tx: &SseTx, proto: Protocol, model: &str, exhaust_msg: &str) {
-    send_stream_error_wb(tx, proto, model, json!("no_healthy_account"), exhaust_msg);
+fn send_pseudo_exhaust_frame(tx: &SseTx, proto: Protocol, model: &str, code: &str, exhaust_msg: &str) {
+    send_stream_error_wb(tx, proto, model, json!(code), exhaust_msg);
 }
 
 /// choice/message 提取（completion 侧与 wb_sse::completion_to_anthropic 同口径）
@@ -2206,13 +2154,11 @@ pub(crate) fn run_wb_stream(
             if allowed_set.as_ref().map_or(false, |a| !a.contains(&b.uid)) {
                 return None;
             }
-            // issue #206：粘性账号对模型冷却中 → 放弃绑定（冷却让位语义）
-            if account_model_cooling_remaining(state, &b.uid, model).is_some() {
-                return None;
-            }
+            // issue #206：绑定账号对该模型冷却中（429 模型维度限流）→ 忽略粘性，
+            // 走正常调度换可用账号（池内冷却表在 pick_by_uid_for_model 内判定）
             state
                 .route_pool()
-                .pick_by_uid(&b.uid, false)
+                .pick_by_uid_for_model(&b.uid, false, Some(model))
                 .map(|_| (b.uid, b.conv_id, b.explicit))
         });
     let sticky_uid: Option<String> = sticky0.as_ref().map(|(u, _, _)| u.clone());
@@ -2227,7 +2173,13 @@ pub(crate) fn run_wb_stream(
         .and_then(|(u, _, explicit)| {
             state
                 .route_pool()
-                .pick_sticky_yield(u, allowed_set.as_ref(), false, *explicit)
+                .pick_sticky_yield_for_model(
+                    u,
+                    allowed_set.as_ref(),
+                    false,
+                    Some(model),
+                    *explicit,
+                )
                 .map(|(p, ev)| {
                     if let Some(ev) = ev {
                         state.logger.log_sched_event(&ev);
@@ -2235,14 +2187,21 @@ pub(crate) fn run_wb_stream(
                     p
                 })
         })
+        // issue #206：专一绑定账号对该模型冷却中 → 让位走正常调度（空 tried +
+        // 恒 allowed/dedicated 与直调等价）
         .or_else(|| {
-            // issue #206：专一绑定同样按账号×模型冷却过滤（冷却中视为不可用，
-            // 交由常规调度让位给其他账号）
-            let uid = dedicated.as_deref()?;
-            if account_model_cooling_remaining(state, uid, model).is_some() {
-                return None;
-            }
-            state.route_pool().pick_by_uid(uid, false)
+            dedicated.as_deref().and_then(|uid| {
+                state
+                    .route_pool()
+                    .pick_excluding_constrained_for_model(
+                        &HashSet::new(),
+                        allowed_set.as_ref(),
+                        Some(uid),
+                        false,
+                        Some(model),
+                    )
+                    .map(|(p, _)| p)
+            })
         });
 
     let mut tried: HashSet<String> = HashSet::new();
@@ -2279,14 +2238,12 @@ pub(crate) fn run_wb_stream(
         // ── 取号：粘性/专一命中优先，否则按 Key 约束 + 调度策略；换号后仅走策略 ──
         let picked = match first_pick.take() {
             Some(p) => p,
-            None => match state.route_pool().pick_excluding_constrained_ev_matching(
+            None => match state.route_pool().pick_excluding_constrained_for_model(
                 &tried,
                 allowed_set.as_ref(),
                 dedicated.as_deref(),
                 false,
-                // issue #206：账号×模型冷却过滤——SoftRate 429 对某账号某模型
-                // 冷却后，该账号在其他模型仍可用
-                &|uid| account_model_cooling_remaining(state, uid, model).is_none(),
+                Some(&model),
             ) {
                 Some((p, ev)) => {
                     // F-77⑤ 可观测：busy_yield / busy_fallback 调度事件
@@ -2320,6 +2277,44 @@ pub(crate) fn run_wb_stream(
                         continue;
                     }
                     let duration_ms = start_ts.elapsed().as_millis() as u64;
+                    // 429 账号×模型冷却兜底：账号级仍有可选、但全被该模型冷却挡掉时，
+                    // 返回 429 + 正确剩余秒，而不是误导性的 503 no_healthy_account
+                    //（积分耗尽/禁用仍走下方 503，healthy_total == 0 时自然跳过）。
+                    if state
+                        .route_pool()
+                        .selectable_stats_in(None, false)
+                        .0
+                        > 0
+                    {
+                        if let Some(rem) = state
+                            .route_pool()
+                            .model_cooldown_remaining_max_in(model, allowed_set.as_ref())
+                        {
+                            let msg = format!("model {model} cooling down, retry after {rem}s");
+                            // 请求行先落（M-2 口径：移交成功同样留行 = 本池尝试记录）
+                            state.logger.log_request(
+                                state.pool_label(), "POST", "/v2/chat/completions", &model, true, 429, "none",
+                                duration_ms, &key_name, "", Some(&msg),
+                            );
+                            // 指纹短记忆口径维持（对齐 503 收尾每轮调用）：模型冷却耗尽非指纹拦截
+                            super::wb_payload::mark_channel_fp_block(state.pool_label(), false);
+                            // 审查修复（PR #309 双审 Medium）：429 终局前先试跨池移交——
+                            // 双源模型本池全冷却时由健康 fallback 池立即接管，不因 429
+                            // 提前终局损失可用性；移交失败/无链才 429 终局（A-1 口径：
+                            // 记账后置到移交失败之后，防双记账）
+                            if !fallback.is_empty() && !tx.is_closed() {
+                                if super::cross_pool::continue_stream_on_next_pool(
+                                    &state.state, state.pool_label(), fallback, body_vec, proto, key_id,
+                                    chat_id, tx, guard, encoded, start_ts,
+                                ) {
+                                    return;
+                                }
+                            }
+                            state.record_usage_bucket(state.usage_bucket(), &model, "none", &key_id, false, true, duration_ms, 0, 0);
+                            send_stream_error_wb(tx, proto, model, json!(429), &msg);
+                            return;
+                        }
+                    }
                     // 审查 P2：轮换耗尽收尾对齐 routes.rs（issue #57 可观测）——
                     // 空完成主导 → 明示渠道指纹拦截语义（账号/模型无关，提示更新
                     // wb_template_map.json），否则维持原文案；code 保持 no_healthy_account
@@ -2465,6 +2460,7 @@ pub(crate) fn run_wb_stream(
             domain: picked.domain.clone(),
             enterprise_id: picked.enterprise_id.clone(),
             global_region: picked.global_region,
+            proxy_url: picked.proxy_url.clone(),
         };
 
         let mut same_attempt: u32 = 0;
@@ -2699,7 +2695,10 @@ pub(crate) fn run_wb_stream(
                                 }
                                 // 已清洗仍命中：指纹拦截与账号无关，换号必再命中
                                 //（issue #57 口径）——Fatal 终局，同上方 HTTP-Err Fatal
-                                let fatal_msg = format!("upstream 400 error: 11128 {}", msg);
+                                // 11128 fatal_11128 错误面（docker sec 批）：客户端透传帧与日志先净化——msg 来自
+                                // 流内 error 事件，可能携带上游敏感串；is_illegal_channel_error 等
+                                // 功能判定在上方已消费原文不受影响
+                                let fatal_msg = format!("upstream 400 error: 11128 {}", sanitize_err_text(&msg));
                                 // 记账（审查修复）：仅未流出（sent_any=false，通用记账
                                 // 块跳过）时补账——已流出时通用块已落终态行，再补即
                                 // requests 重复虚高。归因统一 win_uid（对冲胜者可能与
@@ -2721,7 +2720,7 @@ pub(crate) fn run_wb_stream(
                                 // until）；其余类别维持既有账号级/模型级分账（issue #159）
                                 note_wb_error(state, win_uid, model, kind, Some(&msg), None);
                                 *safe_lock(&state.last_error) =
-                                    Some(format!("wb uid={} code={} msg={}", win_uid, code, msg));
+                                    Some(format!("wb uid={} code={} msg={}", win_uid, code, sanitize_err_text(&msg)));
                             }
                             if !sent_any {
                                 // 流未开始：错误不下发，允许换号重试
@@ -2730,7 +2729,7 @@ pub(crate) fn run_wb_stream(
                             state.logger.log_request_ttfb(
                                 state.pool_label(), "POST", "/v2/chat/completions", model, true, 200, win_uid,
                                 duration_ms, Some(ttfb_ms), &key_name,
-                                &state.route_pool().name_of(win_uid), Some(&msg),
+                                &state.route_pool().name_of(win_uid), Some(&sanitize_err_text(&msg)),
                             );
                             return; // 已有数据流出：就地收尾
                         }
@@ -2751,8 +2750,8 @@ pub(crate) fn run_wb_stream(
                             // issue #298 P2：成功样本记账 + 清本账号连续 401 计数
                             note_wb_chat_success(state.buddy_ai, win_uid);
                             clear_model_failure(state, model);
-                            // issue #206：成功请求解除该账号×该模型的冷却对
-                            clear_account_model_cooldown(state, win_uid, model);
+                            // issue #206：成功同时清该账号×模型冷却（内存 + 持久化）
+                            state.route_pool().clear_model_error(win_uid, model);
                             // 绑定粘性会话（Mutex 内 re-check 防 TOCTOU）
                             state.sticky_bind(&sticky_key, win_uid, &conv_id, now_ts());
                             state.route_sticky().save(&state.data_dir);
@@ -2884,7 +2883,7 @@ pub(crate) fn run_wb_stream(
                                 "wb uid={} status={} body={}",
                                 picked.uid,
                                 status,
-                                safe_slice(&resp_body, 200)
+                                safe_slice(&sanitize_err_text(&resp_body), 200)
                             ));
                             state.logger.log_request(
                                 state.pool_label(), "POST", "/v2/chat/completions", model, true, status, &picked.uid,
@@ -2895,7 +2894,7 @@ pub(crate) fn run_wb_stream(
                             break; // 换号
                         }
                         RetryAction::Fatal => {
-                            let msg = format!("upstream {} error: {}", status, safe_slice(&resp_body, 300));
+                            let msg = format!("upstream {} error: {}", status, safe_slice(&sanitize_err_text(&resp_body), 300));
                             // 终态记账对齐 SwitchKey/耗尽收尾（审查 F3）：Fatal 是请求
                             // 终局，此前仅 log_request 导致用量统计页缺口
                             state.record_usage_bucket(state.usage_bucket(), model, &picked.uid, key_id, false, true,
@@ -2974,6 +2973,26 @@ pub async fn wb_aggregate_chat(
                 .unwrap_or_else(|_| internal_error_response())
         }
         Ok(Err(msg)) => {
+            // PR #309 复审补齐：模型冷却 429 兜底（聚合内核 Json 出口标记）——
+            // 模型冷却 429 是网关主动终局（对齐 #289 流式/跨池口径），非上游账号级
+            // 429 透传，不落入下方「401/403/429 维持 503」决策：返回 429 + Retry-After。
+            if let Some((rem, detail)) = parse_model_cooldown_err(&msg) {
+                let body = match proto {
+                    Protocol::Anthropic => json!({
+                        "type": "error",
+                        "error": {"type": "rate_limit_error", "message": detail},
+                    }),
+                    _ => json!({
+                        "error": {"message": detail, "type": "api_error", "code": "model_cooldown"},
+                    }),
+                };
+                return Response::builder()
+                    .status(StatusCode::TOO_MANY_REQUESTS)
+                    .header("retry-after", rem.to_string())
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap_or_else(|_| internal_error_response());
+            }
             // 审查修复：Fatal 错误透传上游状态码（对齐 SOLO 聚合路径 AggregateFail::Upstream）。
             // 上游 400/404/413 等请求级错误此前被统一降级 503 no_healthy_account，
             // 严格客户端（Codex/Claude Code）会按「可重试临时故障」无意义重试；
@@ -3087,14 +3106,11 @@ pub(crate) fn wb_aggregate_core(
             if allowed_set.as_ref().map_or(false, |a| !a.contains(&b.uid)) {
                 return None;
             }
-            // issue #206：粘性账号对模型冷却中 → 放弃绑定（冷却让位语义），
-            // 防聚合/伪流式固定打冷却中的账号（口径同 run_wb_stream sticky0）
-            if account_model_cooling_remaining(&state, &b.uid, &model).is_some() {
-                return None;
-            }
+            // issue #206：绑定账号对该模型冷却中（429 模型维度限流）→ 忽略粘性，
+            // 走正常调度换可用账号（池内冷却表在 pick_by_uid_for_model 内判定）
             state
                 .route_pool()
-                .pick_by_uid(&b.uid, false)
+                .pick_by_uid_for_model(&b.uid, false, Some(&model))
                 .map(|_| (b.uid, b.conv_id, b.explicit))
         });
     let sticky_uid: Option<String> = sticky0.as_ref().map(|(u, _, _)| u.clone());
@@ -3107,7 +3123,13 @@ pub(crate) fn wb_aggregate_core(
         .and_then(|(u, _, explicit)| {
             state
                 .route_pool()
-                .pick_sticky_yield(u, allowed_set.as_ref(), false, *explicit)
+                .pick_sticky_yield_for_model(
+                    u,
+                    allowed_set.as_ref(),
+                    false,
+                    Some(&model),
+                    *explicit,
+                )
                 .map(|(p, ev)| {
                     if let Some(ev) = ev {
                         state.logger.log_sched_event(&ev);
@@ -3115,14 +3137,20 @@ pub(crate) fn wb_aggregate_core(
                     p
                 })
         })
+        // issue #206：专一绑定账号对该模型冷却中 → 让位走正常调度（口径同流式路径）
         .or_else(|| {
-            // issue #206：专一绑定同样按账号×模型冷却过滤（冷却中视为不可用，
-            // 交由常规调度让位给其他账号；口径同 run_wb_stream 专一分支）
-            let uid = dedicated.as_deref()?;
-            if account_model_cooling_remaining(&state, uid, &model).is_some() {
-                return None;
-            }
-            state.route_pool().pick_by_uid(uid, false)
+            dedicated.as_deref().and_then(|uid| {
+                state
+                    .route_pool()
+                    .pick_excluding_constrained_for_model(
+                        &HashSet::new(),
+                        allowed_set.as_ref(),
+                        Some(uid),
+                        false,
+                        Some(&model),
+                    )
+                    .map(|(p, _)| p)
+            })
         });
 
     let mut tried: HashSet<String> = HashSet::new();
@@ -3152,14 +3180,12 @@ pub(crate) fn wb_aggregate_core(
         }
         let picked = match first_pick.take() {
             Some(p) => p,
-            None => match state.route_pool().pick_excluding_constrained_ev_matching(
+            None => match state.route_pool().pick_excluding_constrained_for_model(
                 &tried,
                 allowed_set.as_ref(),
                 dedicated.as_deref(),
                 false,
-                // issue #206：账号×模型冷却过滤——SoftRate 429 对某账号某模型
-                // 冷却后，该账号在其他模型仍可用
-                &|uid| account_model_cooling_remaining(&state, uid, &model).is_none(),
+                Some(&model),
             ) {
                 Some((p, ev)) => {
                     if let Some(ev) = ev {
@@ -3192,6 +3218,53 @@ pub(crate) fn wb_aggregate_core(
                         }
                         tried = new_tried;
                         continue;
+                    }
+                    // PR #309 复审补齐：429 账号×模型冷却兜底（对齐 run_wb_stream
+                    // 流式路径）——账号级仍有可选、但全被该模型冷却挡掉时返回 429
+                    // + 正确剩余秒，而非误导性 no_healthy_account（积分耗尽/禁用
+                    // 仍走下方 503 收尾，healthy_total == 0 时自然跳过）。
+                    if state.route_pool().selectable_stats_in(None, false).0 > 0 {
+                        if let Some(rem) = state
+                            .route_pool()
+                            .model_cooldown_remaining_max_in(&model, allowed_set.as_ref())
+                        {
+                            let msg = format!("model {model} cooling down, retry after {rem}s");
+                            // 请求行先落（M-2 口径：移交成功同样留行 = 本池尝试记录）
+                            state.logger.log_request(
+                                state.pool_label(), "POST", "/v2/chat/completions", &model, stream, 429, "none",
+                                start_ts.elapsed().as_millis() as u64, &key_name, "", Some(&msg),
+                            );
+                            // 指纹短记忆口径维持（对齐 503 收尾每轮调用）：模型冷却耗尽非指纹拦截
+                            super::wb_payload::mark_channel_fp_block(state.pool_label(), false);
+                            // 审查修复（PR #309 双审 Medium）：429 终局前先试跨池移交
+                            //（仅 Sse 出口有链，Json 出口恒无移交）——移交失败/无链才
+                            // 429 终局（A-1 口径：记账后置到移交失败之后，防双记账）
+                            if !fallback.is_empty() {
+                                if let AggregateSink::Sse { tx, proto, chat_id } = &sink {
+                                    if !tx.is_closed() {
+                                        if super::cross_pool::continue_stream_on_next_pool(
+                                            &state.state, state.pool_label(), &fallback, &body_vec, *proto,
+                                            &key_id, chat_id, tx, guard, &encoded, start_ts,
+                                        ) {
+                                            return Ok(AggregateOutcome::SseSent);
+                                        }
+                                    }
+                                }
+                            }
+                            state.record_usage_bucket(state.usage_bucket(), &model, "none", &key_id, false, stream,
+                                start_ts.elapsed().as_millis() as u64, 0, 0);
+                            return match sink {
+                                AggregateSink::Sse { tx, proto, .. } => {
+                                    send_pseudo_exhaust_frame(&tx, proto, &model, "model_cooldown", &msg);
+                                    Ok(AggregateOutcome::SseSent)
+                                }
+                                // Json 出口：模型冷却 429 是网关主动终局（非上游账号
+                                // 级 429 透传），不落入下方「401/403/429 维持 503」
+                                // 既有决策——用独立前缀标记剩余秒，wb_aggregate_chat
+                                // 据此返回 429 + Retry-After（parse_model_cooldown_err）
+                                AggregateSink::Json => Err(format!("model_cooldown {rem}: {msg}")),
+                            };
+                        }
                     }
                     // 审查 P2：轮换耗尽收尾对齐 routes.rs——空完成主导 → 指纹拦截语义
                     let (healthy_total, _) = state.route_pool().selectable_stats_in(None, false);
@@ -3236,7 +3309,7 @@ pub(crate) fn wb_aggregate_core(
                         }
                         state.record_usage_bucket(state.usage_bucket(), &model, "none", &key_id, false, stream,
                             start_ts.elapsed().as_millis() as u64, 0, 0);
-                        send_pseudo_exhaust_frame(&tx, proto, &model, &exhaust_msg);
+                        send_pseudo_exhaust_frame(&tx, proto, &model, "no_healthy_account", &exhaust_msg);
                         return Ok(AggregateOutcome::SseSent);
                     }
                     state.record_usage_bucket(state.usage_bucket(), &model, "none", &key_id, false, stream,
@@ -3315,6 +3388,7 @@ pub(crate) fn wb_aggregate_core(
             domain: picked.domain.clone(),
             enterprise_id: picked.enterprise_id.clone(),
             global_region: picked.global_region,
+            proxy_url: picked.proxy_url.clone(),
         };
 
         let mut same_attempt: u32 = 0;
@@ -3385,8 +3459,8 @@ pub(crate) fn wb_aggregate_core(
                             // issue #298 P2：成功样本记账 + 清本账号连续 401 计数
                             note_wb_chat_success(state.buddy_ai, win_uid);
                             clear_model_failure(&state, &model);
-                            // issue #206：成功请求解除该账号×该模型的冷却对
-                            clear_account_model_cooldown(&state, win_uid, &model);
+                            // issue #206：成功同时清该账号×模型冷却（内存 + 持久化）
+                            state.route_pool().clear_model_error(win_uid, &model);
                             state.sticky_bind(&sticky_key, win_uid, &conv_id, now_ts());
                             state.route_sticky().save(&state.data_dir);
                             state.logger.log_request_ttfb(
@@ -3463,7 +3537,9 @@ pub(crate) fn wb_aggregate_core(
                                 );
                                 // 已清洗仍命中：指纹拦截与账号无关，换号必再命中
                                 //（issue #57 口径）——Fatal 终局，外层透传 400
-                                let fatal_msg = format!("upstream 400 error: 11128 {}", msg);
+                                // 11128 错误面（docker sec 批）：客户端透传帧与日志先净化——msg 来自
+                                // 流内 error 事件，可能携带上游敏感串
+                                let fatal_msg = format!("upstream 400 error: 11128 {}", sanitize_err_text(&msg));
                                 // 记账（审查修复）：归因统一 win_uid（对冲胜者可能
                                 // 与 picked 不一致，与上方日志及流式 Fatal 口径一致）
                                 state.record_usage_bucket(state.usage_bucket(), &model, win_uid, &key_id, false, stream, duration_ms, 0, 0);
@@ -3477,7 +3553,7 @@ pub(crate) fn wb_aggregate_core(
                                 // Err——否则客户端只收到 keep-alive 后连接静默关闭
                                 //（Json sink 由 wb_aggregate_chat 外层映射 HTTP 错误，跳过）
                                 if let AggregateSink::Sse { tx, proto, .. } = &sink {
-                                    send_pseudo_exhaust_frame(tx, *proto, &model, &fatal_msg);
+                                    send_pseudo_exhaust_frame(tx, *proto, &model, "no_healthy_account", &fatal_msg);
                                 }
                                 return Err(fatal_msg);
                             }
@@ -3488,13 +3564,13 @@ pub(crate) fn wb_aggregate_core(
                                 note_wb_error(&state, win_uid, &model, kind, Some(&msg), None);
                             }
                             *safe_lock(&state.last_error) =
-                                Some(format!("wb uid={} code={} msg={}", win_uid, code, msg));
+                                Some(format!("wb uid={} code={} msg={}", win_uid, code, sanitize_err_text(&msg)));
                             // 每请求终态单行（审查问题6）：换号是中间态不落账
                             // （终局由后续成功行/耗尽 none 行统一落）
                             state.logger.log_request_ttfb(
                                 state.pool_label(), "POST", "/v2/chat/completions", &model, stream, 200, win_uid,
                                 duration_ms, Some(ttfb_ms), &key_name,
-                                &state.route_pool().name_of(win_uid), Some(&msg),
+                                &state.route_pool().name_of(win_uid), Some(&sanitize_err_text(&msg)),
                             );
                             // 流内错误且未产出内容 → 换号重试
                             break;
@@ -3633,17 +3709,17 @@ pub(crate) fn wb_aggregate_core(
                                 state.pool_label(), "POST", "/v2/chat/completions", &model, stream, status, &picked.uid,
                                 start_ts.elapsed().as_millis() as u64,
                                 &key_name, &state.route_pool().name_of(&picked.uid),
-                                Some(&safe_slice(&resp_body, 300)),
+                                Some(&safe_slice(&sanitize_err_text(&resp_body), 300)),
                             );
                             let fatal_msg = format!(
                                 "upstream {} error: {}",
                                 status,
-                                safe_slice(&resp_body, 300)
+                                safe_slice(&sanitize_err_text(&resp_body), 300)
                             );
                             // Sse sink Fatal 收尾（伪流式静默断流修复，口径同 11128
                             // Fatal 分支）：发 proto 错误帧防客户端静默断流
                             if let AggregateSink::Sse { tx, proto, .. } = &sink {
-                                send_pseudo_exhaust_frame(tx, *proto, &model, &fatal_msg);
+                                send_pseudo_exhaust_frame(tx, *proto, &model, "no_healthy_account", &fatal_msg);
                             }
                             return Err(fatal_msg);
                         }
@@ -3734,13 +3810,12 @@ pub async fn wb_tool_exec_chat(
         let resp_id = format!("resp_{}", now_ts());
 
         'accounts: loop {
-            let picked = match state.route_pool().pick_excluding_constrained_ev_matching(
+            let picked = match state.route_pool().pick_excluding_constrained_for_model(
                 &tried,
                 allowed_set.as_ref(),
                 dedicated.as_deref(),
                 false,
-                // issue #206：账号×模型冷却过滤（对齐流式路径）
-                &|uid| account_model_cooling_remaining(&state, uid, &model).is_none(),
+                Some(&model),
             ) {
                 Some((p, ev)) => {
                     if let Some(ev) = ev {
@@ -3778,6 +3853,7 @@ pub async fn wb_tool_exec_chat(
                 domain: picked.domain.clone(),
                 enterprise_id: picked.enterprise_id.clone(),
                 global_region: picked.global_region,
+                proxy_url: picked.proxy_url.clone(),
             };
             let mut same_attempt: u32 = 0;
 
@@ -3867,8 +3943,8 @@ pub async fn wb_tool_exec_chat(
                                     Some(&super::transport_cut_note(&msg)),
                                 );
                                 *safe_lock(&state.last_error) =
-                                    Some(format!("wb-toolexec uid={} code={} msg={}", picked.uid, code, msg));
-                                break Err(msg);
+                                    Some(format!("wb-toolexec uid={} code={} msg={}", picked.uid, code, sanitize_err_text(&msg)));
+                                break Err(sanitize_err_text(&msg));
                             }
                             // 11128 流内形态（issue #123）：口径同下方 Err 分支——
                             // round 回退重跑当前轮（不消耗轮次，下一轮循环顶部
@@ -3902,9 +3978,9 @@ pub async fn wb_tool_exec_chat(
                                     );
                                 }
                                 *safe_lock(&state.last_error) = Some(format!(
-                                    "wb-toolexec uid={} code={} msg={}", picked.uid, code, msg
+                                    "wb-toolexec uid={} code={} msg={}", picked.uid, code, sanitize_err_text(&msg)
                                 ));
-                                break Err(msg);
+                                break Err(sanitize_err_text(&msg));
                             }
                             let kind = classify_wb_error(code, &msg);
                             if kind != ErrKind::None {
@@ -3913,8 +3989,8 @@ pub async fn wb_tool_exec_chat(
                                 note_wb_error(&state, &picked.uid, &model, kind, Some(&msg), None);
                             }
                             *safe_lock(&state.last_error) =
-                                Some(format!("wb-toolexec uid={} code={} msg={}", picked.uid, code, msg));
-                            break Err(msg);
+                                Some(format!("wb-toolexec uid={} code={} msg={}", picked.uid, code, sanitize_err_text(&msg)));
+                            break Err(sanitize_err_text(&msg));
                         }
                         let Some(completion) = completion else {
                             break Err("上游返回空响应".to_string());
@@ -4101,10 +4177,10 @@ pub async fn wb_tool_exec_chat(
                                     note_wb_error(&state, &picked.uid, &model, kind,
                                         upstream.as_deref(), retry_after);
                                 }
-                                break Err(format!("upstream {} error: {}", status, safe_slice(&resp_body, 200)));
+                                break Err(format!("upstream {} error: {}", status, safe_slice(&sanitize_err_text(&resp_body), 200)));
                             }
                             RetryAction::Fatal => {
-                                break Err(format!("upstream {} error: {}", status, safe_slice(&resp_body, 300)));
+                                break Err(format!("upstream {} error: {}", status, safe_slice(&sanitize_err_text(&resp_body), 300)));
                             }
                         }
                     }
@@ -4117,8 +4193,8 @@ pub async fn wb_tool_exec_chat(
                     // issue #298 P2：成功样本记账 + 清本账号连续 401 计数
                     note_wb_chat_success(state.buddy_ai, &picked.uid);
                     clear_model_failure(&state, &model);
-                    // issue #206：成功请求解除该账号×该模型的冷却对
-                    clear_account_model_cooldown(&state, &picked.uid, &model);
+                    // issue #206：成功同时清该账号×模型冷却（内存 + 持久化）
+                    state.route_pool().clear_model_error(&picked.uid, &model);
                     success_uid = Some(picked.uid.clone());
                     final_completion = Some(c);
                     break 'accounts;
@@ -4335,6 +4411,13 @@ fn internal_error_response() -> Response {
         .status(StatusCode::INTERNAL_SERVER_ERROR)
         .body(Body::from("{\"error\":{\"message\":\"internal error\"}}"))
         .unwrap()
+}
+
+/// 错误面净化（docker sec 批）：流内/HTTP 错误摘要先过净化管道再截断——上游
+/// 响应体可能携带 token/authorization 素材，直达 last_error/日志/客户端错误帧；
+/// 功能性消费（classify_wb_error/note_wb_error/upstream_msg）保持原文不影响分类
+fn sanitize_err_text(s: &str) -> String {
+    crate::fs_utils::sanitize_upstream_body_for_log(s)
 }
 
 /// 字符边界安全截断（审查 P2-2）：字节落点在多字节字符内时回退到前一个边界，
@@ -5156,6 +5239,318 @@ mod tests {
         assert_eq!(u["cache_write_token"], serde_json::json!(0));
     }
 
+    // ==================== 伪流式 SSE 帧合成测试（issue #213 §4.4 S4） ====================
+
+    /// 收帧辅助：collector 线程收满通道（tx drop 后通道关闭终止），
+    /// 返回原始帧字符串列表（synth_* 内部 blocking_send 要求非 async 上下文，
+    /// 测试线程恰好满足；通道类型与 SseTx 一致）
+    fn collect_frames(
+        f: impl FnOnce(&tokio::sync::mpsc::Sender<Result<bytes::Bytes, std::io::Error>>) + Send + 'static,
+    ) -> Vec<String> {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(64);
+        let handle = std::thread::spawn(move || {
+            let mut frames = Vec::new();
+            while let Some(item) = rx.blocking_recv() {
+                if let Ok(bytes) = item {
+                    frames.push(String::from_utf8(bytes.to_vec()).unwrap());
+                }
+            }
+            frames
+        });
+        f(&tx);
+        drop(tx);
+        handle.join().unwrap()
+    }
+
+    /// 提取 data: 载荷 JSON（[DONE] 返回 None）
+    fn data_payload(frame: &str) -> Option<Value> {
+        let body = frame.strip_prefix("data: ")?.trim_end();
+        if body == "[DONE]" {
+            return None;
+        }
+        Some(serde_json::from_str(body).unwrap())
+    }
+
+    /// OpenAI 纯文本 completion：role 首帧 → 内容帧 → stop 收尾 → [DONE]
+    #[test]
+    fn synth_openai_plain_text_frame_sequence() {
+        let completion = json!({
+            "id": "chatcmpl-x",
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant", "content": "你好世界"}}],
+            "usage": null,
+        });
+        let frames = collect_frames(move |tx| {
+            synth_openai(tx, &completion, "cid1", "gpt-test");
+        });
+        // 首帧(role) + 1 内容帧(短文本不切片) + 收尾帧 + [DONE]
+        assert_eq!(frames.len(), 4, "frames: {frames:?}");
+        assert!(frames.last().unwrap() == "data: [DONE]\n\n", "末帧 [DONE]");
+        // 首帧：role 帧（finish_reason null）
+        let first = data_payload(&frames[0]).unwrap();
+        assert_eq!(first["choices"][0]["delta"]["role"], json!("assistant"));
+        assert_eq!(first["choices"][0]["finish_reason"], Value::Null);
+        // 内容帧：整段文本
+        let content = data_payload(&frames[1]).unwrap();
+        assert_eq!(content["choices"][0]["delta"]["content"], json!("你好世界"));
+        // 收尾帧：finish_reason stop
+        let finish = data_payload(&frames[2]).unwrap();
+        assert_eq!(finish["choices"][0]["delta"], json!({}));
+        assert_eq!(finish["choices"][0]["finish_reason"], json!("stop"));
+        assert_eq!(finish["object"], json!("chat.completion.chunk"));
+    }
+
+    // ==================== issue #280 回提：伪流式收尾截断语义透传 ====================
+
+
+
+    /// OpenAI tool_calls + usage：tool_calls 逐项帧、usage 帧（choices:[]）、
+    /// finish_reason:"tool_calls"
+    #[test]
+    fn synth_openai_tool_calls_and_usage() {
+        let completion = json!({
+            "choices": [{"index": 0, "finish_reason": "tool_calls",
+                         "message": {"role": "assistant", "content": "",
+                                     "tool_calls": [{"index": 0, "id": "call_a", "type": "function",
+                                                     "function": {"name": "get_weather", "arguments": "{\"city\":\"北京\"}"}}]}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+        });
+        let frames = collect_frames(move |tx| {
+            synth_openai(tx, &completion, "cid2", "gpt-test");
+        });
+        // role + 内容帧(空文本仍有空串切片帧) + tool_calls 帧 + usage 帧 + finish + [DONE]
+        let datas: Vec<Option<Value>> =
+            frames.iter().map(|f| data_payload(f)).collect();
+        assert_eq!(frames.last().unwrap(), "data: [DONE]\n\n");
+        // tool_calls 帧：delta.tool_calls 整段下发
+        let tc_frame = datas.iter().flatten()
+            .find(|d| d["choices"][0]["delta"]["tool_calls"].is_array())
+            .expect("必须有 tool_calls 帧");
+        assert_eq!(tc_frame["choices"][0]["delta"]["tool_calls"][0]["id"], json!("call_a"));
+        assert_eq!(tc_frame["choices"][0]["delta"]["tool_calls"][0]["function"]["name"],
+                   json!("get_weather"));
+        // usage 帧：choices 为空数组
+        let usage_frame = datas.iter().flatten()
+            .find(|d| d.get("usage").is_some())
+            .expect("必须有 usage 帧");
+        assert_eq!(usage_frame["choices"], json!([]));
+        assert_eq!(usage_frame["usage"]["total_tokens"], json!(15));
+        // 收尾帧 finish_reason:"tool_calls"
+        let finish = datas.iter().flatten()
+            .find(|d| d["choices"][0]["finish_reason"] == json!("tool_calls"))
+            .expect("收尾帧必须 tool_calls");
+        assert_eq!(finish["choices"][0]["delta"], json!({}));
+    }
+
+
+
+    /// Anthropic 纯文本：message_start → content_block_start → text_delta×N →
+    /// content_block_stop → message_delta → message_stop 五类事件完整
+    #[test]
+    fn synth_anthropic_plain_text_event_sequence() {
+        let completion = json!({
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant", "content": "你好"}}],
+            "usage": {"prompt_tokens": 7, "completion_tokens": 3},
+        });
+        let frames = collect_frames(move |tx| {
+            synth_anthropic(tx, &completion, "cid3", "claude-x");
+        });
+        // message_start + block_start + 1 delta + block_stop + message_delta + message_stop
+        assert_eq!(frames.len(), 6, "frames: {frames:?}");
+        let events: Vec<&str> = frames.iter()
+            .filter_map(|f| f.strip_prefix("event: "))
+            .filter_map(|rest| rest.split('\n').next())
+            .collect();
+        assert_eq!(events, vec![
+            "message_start", "content_block_start", "content_block_delta",
+            "content_block_stop", "message_delta", "message_stop",
+        ]);
+        // message_start 元信息
+        let start: Value = serde_json::from_str(
+            frames[0].split("\ndata: ").nth(1).unwrap().trim_end(),
+        ).unwrap();
+        assert_eq!(start["type"], json!("message_start"));
+        assert_eq!(start["message"]["usage"]["input_tokens"], json!(7));
+        // text_delta 内容
+        let delta: Value = serde_json::from_str(
+            frames[2].split("\ndata: ").nth(1).unwrap().trim_end(),
+        ).unwrap();
+        assert_eq!(delta["delta"]["type"], json!("text_delta"));
+        assert_eq!(delta["delta"]["text"], json!("你好"));
+        // message_delta stop_reason + usage
+        let msg_delta: Value = serde_json::from_str(
+            frames[4].split("\ndata: ").nth(1).unwrap().trim_end(),
+        ).unwrap();
+        assert_eq!(msg_delta["delta"]["stop_reason"], json!("end_turn"));
+        assert_eq!(msg_delta["usage"]["output_tokens"], json!(3));
+    }
+
+    /// Responses：created → output_item.added → output_text.delta →
+    /// output_item.done → completed，items 含文本
+    #[test]
+    fn synth_responses_created_items_completed() {
+        let completion = json!({
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant", "content": "回复正文"}}],
+        });
+        let frames = collect_frames(move |tx| {
+            synth_responses(tx, &completion, "cid4", "gpt-test", &HashSet::new());
+        });
+        let events: Vec<&str> = frames.iter()
+            .filter_map(|f| f.strip_prefix("event: "))
+            .filter_map(|rest| rest.split('\n').next())
+            .collect();
+        assert!(events.contains(&"response.created"), "events: {events:?}");
+        assert!(events.contains(&"response.output_item.added"));
+        assert!(events.contains(&"response.output_text.delta"));
+        assert!(events.contains(&"response.output_item.done"));
+        assert_eq!(events.last().copied(), Some("response.completed"));
+        // delta 事件文本拼接 = 原文
+        let mut text = String::new();
+        for f in &frames {
+            if f.starts_with("event: response.output_text.delta") {
+                let v: Value = serde_json::from_str(f.split("\ndata: ").nth(1).unwrap().trim_end()).unwrap();
+                text.push_str(v["delta"].as_str().unwrap_or(""));
+            }
+        }
+        assert_eq!(text, "回复正文");
+        // completed 载荷含 message item 文本
+        let last = frames.last().unwrap();
+        let v: Value = serde_json::from_str(last.split("\ndata: ").nth(1).unwrap().trim_end()).unwrap();
+        assert_eq!(v["response"]["status"], json!("completed"));
+        assert_eq!(v["response"]["output"][0]["type"], json!("message"));
+    }
+
+    /// OpenAiText：text 帧（legacy choices[0].text）→ finish 帧 → [DONE]
+    #[test]
+    fn synth_openai_text_frames() {
+        let completion = json!({
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant", "content": "legacy text"}}],
+        });
+        let frames = collect_frames(move |tx| {
+            synth_openai_text(tx, &completion, "cid5", "gpt-test");
+        });
+        // 1 text 帧 + finish 帧 + [DONE]
+        assert_eq!(frames.len(), 3, "frames: {frames:?}");
+        let text = data_payload(&frames[0]).unwrap();
+        assert_eq!(text["object"], json!("text_completion"));
+        assert_eq!(text["choices"][0]["text"], json!("legacy text"));
+        assert_eq!(text["choices"][0]["finish_reason"], Value::Null);
+        let finish = data_payload(&frames[1]).unwrap();
+        assert_eq!(finish["choices"][0]["text"], json!(""));
+        assert_eq!(finish["choices"][0]["finish_reason"], json!("stop"));
+        assert_eq!(frames.last().unwrap(), "data: [DONE]\n\n");
+    }
+
+    /// 客户端断连（tx 关闭）：合成函数逐帧 short-circuit return，不 panic 不死循环
+    #[test]
+    fn synth_short_circuits_on_disconnected_tx() {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(4);
+        drop(rx); // 接收端立即关闭
+        let completion = json!({
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant", "content": "断连"}}],
+        });
+        // 所有合成器均须静默返回（send 失败 → return false → 提前退出）
+        synth_openai(&tx, &completion, "c", "m");
+        synth_anthropic(&tx, &completion, "c", "m");
+        synth_responses(&tx, &completion, "c", "m", &HashSet::new());
+        synth_openai_text(&tx, &completion, "c", "m");
+        send_pseudo_exhaust_frame(&tx, Protocol::OpenAi, "gpt-test", "no_healthy_account", "耗尽");
+        send_pseudo_exhaust_frame(&tx, Protocol::Anthropic, "gpt-test", "no_healthy_account", "耗尽");
+        send_pseudo_exhaust_frame(&tx, Protocol::Responses, "gpt-test", "no_healthy_account", "耗尽");
+    }
+
+    /// 伪流式耗尽收尾错误帧（S5）：各协议帧形态对齐 wb_stream_chat 耗尽口径
+    #[test]
+    fn pseudo_exhaust_frame_per_proto() {
+        // OpenAi：data 错误帧 + [DONE]
+        let frames = collect_frames(move |tx| {
+            send_pseudo_exhaust_frame(tx, Protocol::OpenAi, "gpt-test", "no_healthy_account", "池内无可用账号");
+        });
+        assert_eq!(frames.len(), 2);
+        let err = data_payload(&frames[0]).unwrap();
+        assert_eq!(err["error"]["code"], json!("no_healthy_account"));
+        assert_eq!(err["error"]["message"], json!("池内无可用账号"));
+        assert_eq!(frames.last().unwrap(), "data: [DONE]\n\n");
+
+        // OpenAiText：同 OpenAi 帧形态（data 错误帧 + [DONE]）
+        let frames = collect_frames(move |tx| {
+            send_pseudo_exhaust_frame(tx, Protocol::OpenAiText, "gpt-test", "no_healthy_account", "池内无可用账号");
+        });
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames.last().unwrap(), "data: [DONE]\n\n");
+
+        // Anthropic：event: error 帧 + message_stop 收口（docker send_stream_error_full 同族加固）
+        let frames = collect_frames(move |tx| {
+            send_pseudo_exhaust_frame(tx, Protocol::Anthropic, "gpt-test", "no_healthy_account", "池内无可用账号");
+        });
+        assert_eq!(frames.len(), 2, "frames: {frames:?}");
+        assert!(frames[0].starts_with("event: error\ndata: "));
+        assert!(frames[1].starts_with("event: message_stop\ndata: "));
+        let err: Value = serde_json::from_str(frames[0].split("\ndata: ").nth(1).unwrap().trim_end()).unwrap();
+        assert_eq!(err["type"], json!("error"));
+        assert_eq!(err["error"]["type"], json!("api_error"));
+        assert_eq!(err["error"]["message"], json!("池内无可用账号"));
+
+        // Responses：event: response.failed 帧（error.code = no_healthy_account）
+        let frames = collect_frames(move |tx| {
+            send_pseudo_exhaust_frame(tx, Protocol::Responses, "gpt-test", "no_healthy_account", "池内无可用账号");
+        });
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].starts_with("event: response.failed\ndata: "));
+        let body: Value = serde_json::from_str(frames[0].split("\ndata: ").nth(1).unwrap().trim_end()).unwrap();
+        assert_eq!(body["type"], json!("response.failed"));
+        assert_eq!(body["response"]["status"], json!("failed"));
+        assert_eq!(body["response"]["error"]["code"], json!("no_healthy_account"));
+    }
+
+    /// PR #309 复审补齐：model_cooldown 码透传（OpenAI 系 data 帧 / Responses
+    /// response.failed 帧的 error.code 字段均须携带传入 code）
+    #[test]
+    fn pseudo_exhaust_frame_model_cooldown_code() {
+        // OpenAi：error.code = model_cooldown
+        let frames = collect_frames(move |tx| {
+            send_pseudo_exhaust_frame(tx, Protocol::OpenAi, "gpt-x", "model_cooldown", "model gpt-x cooling down, retry after 90s");
+        });
+        assert_eq!(frames.len(), 2);
+        let err = data_payload(&frames[0]).unwrap();
+        assert_eq!(err["error"]["code"], json!("model_cooldown"));
+        assert_eq!(frames.last().unwrap(), "data: [DONE]\n\n");
+
+        // Responses：response.error.code = model_cooldown
+        let frames = collect_frames(move |tx| {
+            send_pseudo_exhaust_frame(tx, Protocol::Responses, "gpt-x", "model_cooldown", "cooling");
+        });
+        assert_eq!(frames.len(), 1);
+        let body: Value = serde_json::from_str(frames[0].split("\ndata: ").nth(1).unwrap().trim_end()).unwrap();
+        assert_eq!(body["response"]["error"]["code"], json!("model_cooldown"));
+    }
+
+    /// PR #309 复审补齐：模型冷却 429 标记解析——合法前缀、缺前缀、坏数字、
+    /// 缺冒号、前后空白均按约定解析/拒绝
+    #[test]
+    fn parse_model_cooldown_err_boundaries() {
+        let (rem, detail) =
+            parse_model_cooldown_err("model_cooldown 90: model gpt-x cooling down, retry after 90s")
+                .expect("合法标记须解析");
+        assert_eq!(rem, 90);
+        assert_eq!(detail, "model gpt-x cooling down, retry after 90s");
+
+        // 前后空白容忍
+        assert_eq!(
+            parse_model_cooldown_err("model_cooldown  7 : msg").map(|(r, _)| r),
+            Some(7)
+        );
+        // 非本类错误（Fatal/upstream/耗尽）不误吞
+        assert!(parse_model_cooldown_err("upstream 500 error: boom").is_none());
+        assert!(parse_model_cooldown_err("池内无可用账号").is_none());
+        assert!(parse_model_cooldown_err("model_cooldown notanumber: msg").is_none());
+        assert!(parse_model_cooldown_err("model_cooldown 90").is_none());
+    }
+
     /// 预算耗尽判定（issue #213 阶段2）：budget=0 旧行为恒耗尽；rounds 达 budget 耗尽
     #[test]
     fn budget_exhausted_boundaries() {
@@ -5166,6 +5561,29 @@ mod tests {
         assert!(!budget_exhausted(0, 6), "空 tried 首轮不判耗尽");
     }
 
+    /// 播种健康 WB 账号：sync_from_wb 是整池替换语义，多账号必须一次喂入
+    fn seed_wb_accounts(state: &super::super::ApiSharedState, uids: &[&str]) {
+        let accounts: Vec<super::super::pool::WbSyncAccount> = uids
+            .iter()
+            .map(|uid| super::super::pool::WbSyncAccount {
+                uid: (*uid).into(),
+                name: "acc".into(),
+                token: "tk".into(),
+                domain: "d".into(),
+                enterprise_id: String::new(),
+                global_region: false,
+                proxy_url: None,
+                credits: Some(10.0),
+                credits_expire_at: None,
+                credits_fetched_at: None,
+                needs_relogin: false,
+                group_id: String::new(),
+            })
+            .collect();
+        let enabled: Vec<String> = uids.iter().map(|u| u.to_string()).collect();
+        state.wb_pool.sync_from_wb(&accounts, &enabled);
+    }
+
     /// 预算重开轮换判定（issue #213 阶段2）：冷却账号保留、非冷却账号清空、
     /// 全部冷却中（无状态变化）→ None 落耗尽收尾防空转
     #[test]
@@ -5174,6 +5592,9 @@ mod tests {
             "wb_route_budget_retry_test",
         )));
         let state = WbView::wb(shared);
+        // note_model_error 只对池内已存在账号生效 → 一次播种两账号
+        //（sync_from_wb 为整池替换，分两次调用会只剩后一个）
+        seed_wb_accounts(&state.state, &["wb-a", "wb-b"]);
         let model = "gpt-test";
         let tried: HashSet<String> = ["wb-a".to_string(), "wb-b".to_string()].into_iter().collect();
 
@@ -5187,7 +5608,9 @@ mod tests {
 
         // 一账号进冷却（SoftRate 账号×模型冷却）→ 冷却账号保留在 tried（pick 继续
         // 排除，不烧已判定不可用的号），非冷却账号清空（可被 pick 重选）
-        note_account_model_cooldown(&state, "wb-a", model, now_ts() + 120);
+        state
+            .route_pool()
+            .note_model_error("wb-a", model, ErrKind::SoftRate, Some(now_ts() + 120));
         let next = budget_retry_round(&state, &tried, model, 3, 9).expect("有冷却变化必须重开");
         assert!(next.contains("wb-a"), "冷却中的账号必须保留（pick 继续排除它）");
         assert!(!next.contains("wb-b"), "非冷却账号必须清空（重开轮换可再选中）");
@@ -5200,7 +5623,9 @@ mod tests {
         assert!(!next2.contains("wb-b"));
 
         // 全部已试账号均进冷却 → 无可重试候选，落耗尽收尾防空转
-        note_account_model_cooldown(&state, "wb-b", model, now_ts() + 120);
+        state
+            .route_pool()
+            .note_model_error("wb-b", model, ErrKind::SoftRate, Some(now_ts() + 120));
         assert!(budget_retry_round(&state, &tried2, model, 6, 9).is_none());
 
         // rounds 达 budget → 不再重开

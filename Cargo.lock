@@ -72,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "aiwork-core"
-version = "1.7.8"
+version = "1.7.9"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -108,7 +108,7 @@ dependencies = [
 
 [[package]]
 name = "aiwork-server"
-version = "1.7.8"
+version = "1.7.9"
 dependencies = [
  "aiwork-core",
  "axum",

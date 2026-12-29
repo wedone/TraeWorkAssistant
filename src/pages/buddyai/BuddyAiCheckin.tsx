@@ -3,7 +3,7 @@ import { ChevronLeft, ChevronRight, Loader2, PlayCircle } from 'lucide-react';
 import { Badge } from '../../components/ui';
 import PageHeader from '../../components/PageHeader';
 import { api, listen } from '../../lib/tauri';
-import { useAppStore } from '../../store';
+import { SETTINGS_SAVE_REJECTED_MSG, useAppStore } from '../../store';
 import { withMinDelay } from '../../lib/delay';
 import type { BuddyAiAccountView, WbCheckinRecord } from '../../types';
 
@@ -88,7 +88,10 @@ export default function BuddyAiCheckin() {
     } catch (err) {
       // FH-1 审查修复：保存失败回滚本地态（refreshSettings 触发回填 effect）
       await refreshSettings().catch(() => {});
-      pushToast('error', `保存失败（已还原显示）：${String(err).slice(0, 120)}`);
+      // F3 守卫拒绝已由 store toast（此处不重复弹同义错误，防双 toast）
+      if (String(err) !== SETTINGS_SAVE_REJECTED_MSG) {
+        pushToast('error', `保存失败（已还原显示）：${String(err).slice(0, 120)}`);
+      }
     } finally {
       setSaving(false);
     }

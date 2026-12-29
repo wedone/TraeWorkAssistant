@@ -1739,6 +1739,88 @@ pub fn account_cooldowns_save(s: &Store, f: &AccountCooldownsFile) -> Result<(),
     let kv = serde_json::to_string(&f.updated_at).map_err(|e| format!("序列化失败: {e}"))?;
     s.rows_replace_with_kv("account_cooldowns", &rows, "account_cooldowns_updated_at", &kv)
 }
+// ── 429 账号×模型冷却（account_model_cooldowns 表，独立于 account_cooldowns）──
+//
+// pk = "{pool}\u{1f}{uid}\u{1f}{model}"；data 同时冗余三字段，便于跨表诊断与
+// 未来换键时回填。值与 pool::ModelCooldown 同口径，但存储层不依赖 api_server。
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+pub struct ModelCooldownRow {
+    pub pool: String,
+    pub uid: String,
+    pub model: String,
+    /// 解冻时刻（Unix 秒）
+    pub until: i64,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub set_at: i64,
+}
+
+/// 行主键：unit separator（\u{1f}）避免 uid/model 中的普通分隔符冲突
+pub fn account_model_cooldown_pk(pool: &str, uid: &str, model: &str) -> String {
+    format!("{pool}\u{1f}{uid}\u{1f}{model}")
+}
+
+/// 读全表（含过期行；调用方按 `until > now` 过滤，过期行由 delete_expired 清）
+pub fn account_model_cooldowns_load(s: &Store) -> Vec<ModelCooldownRow> {
+    s.rows_all("account_model_cooldowns")
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(_, data)| serde_json::from_value::<ModelCooldownRow>(data).ok())
+        .collect()
+}
+
+pub fn account_model_cooldown_upsert(s: &Store, row: &ModelCooldownRow) -> Result<(), String> {
+    let pk = account_model_cooldown_pk(&row.pool, &row.uid, &row.model);
+    let data = serde_json::to_value(row).map_err(|e| format!("序列化失败: {e}"))?;
+    s.row_upsert("account_model_cooldowns", &pk, &data)
+}
+
+pub fn account_model_cooldown_delete(
+    s: &Store,
+    pool: &str,
+    uid: &str,
+    model: &str,
+) -> Result<(), String> {
+    s.row_delete(
+        "account_model_cooldowns",
+        &account_model_cooldown_pk(pool, uid, model),
+    )
+}
+
+/// 全表清空（“清除冷却”按钮；与 account_cooldowns 分开，互不影响）
+pub fn account_model_cooldowns_clear(s: &Store) -> Result<(), String> {
+    s.rows_replace("account_model_cooldowns", &[])
+}
+
+/// 删除已解冻行；返回删除条数。启动装配时调用，满足“解冻后删记录”。
+pub fn account_model_cooldowns_delete_expired(s: &Store, now: i64) -> Result<usize, String> {
+    let rows = s.rows_all("account_model_cooldowns")?;
+    let mut removed = 0usize;
+    for (pk, data) in rows {
+        let until = data.get("until").and_then(Value::as_i64).unwrap_or(0);
+        if until <= now {
+            s.row_delete("account_model_cooldowns", &pk)?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// 删除指定账号的全部账号×模型冷却行（单账号「清除冷却」/账号删除场景）；
+/// 返回删除条数。表无 uid 索引，全表扫描后逐行删除。
+pub fn account_model_cooldowns_delete_account(s: &Store, uid: &str) -> Result<usize, String> {
+    let rows = s.rows_all("account_model_cooldowns")?;
+    let mut removed = 0usize;
+    for (pk, data) in rows {
+        if data.get("uid").and_then(Value::as_str) == Some(uid) {
+            s.row_delete("account_model_cooldowns", &pk)?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
 
 // ── 套餐身份（pay_status.json → pay_status 表）───────────────────────────────
 
@@ -2002,6 +2084,18 @@ pub fn buddy_ai_pool_load(s: &Store) -> Value {
         .map(|(_, data)| data)
         .collect();
     json!({ "accounts": accounts })
+}
+
+/// 可失败口径读整池（对齐 wb_pool_load_checked）：供按账号解析出站代理等
+/// 「读失败需留证回退」的消费方区分「真空池」与「读失败」
+pub fn buddy_ai_pool_load_checked(s: &Store) -> Result<Value, String> {
+    let accounts: Vec<Value> = s
+        .rows_all("buddy_ai_accounts")?
+        .into_iter()
+        .map(|(_, data)| data)
+        .filter(|v| v.is_object())
+        .collect();
+    Ok(json!({ "accounts": accounts }))
 }
 
 /// 写 buddy-ai 整池（pk = 账号 id，缺 id 用序号占位，语义同 wb_pool_save）

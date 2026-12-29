@@ -60,6 +60,20 @@ pub fn is_transport_reset_error(body: &str) -> bool {
         || m.contains("connection reset")
 }
 
+/// Trae 上游「access_rejected」（issue #277 评论，2026-12-24）：HTTP 403 +
+/// JSON 报文 `{"code":4011,"message":"access_rejected [U002]"}` = Trae 上游
+/// 端点/通道策略级拒绝（同批账号直连 create_agent_task 正常），与账号质量
+/// 无关——正确处置是 Fatal 快速失败（不冷却、不换号、透传上游错误体），
+/// 恰与 11140 账号级风控（换号有意义）相反。
+/// **仅限 Trae 池路径调用**：retry_plan 是 wb/qoder/codearts/trae 四池共享
+/// 纯函数，Trae 专属短语不得挪进共享判定——判定在 routes.rs 两处 Trae
+/// retry_plan 调用点前置改判 Fatal + classify_trae_error 门控，共享口径不动
+pub fn is_access_rejected_error(body: &str) -> bool {
+    // 按报告的 message 原文短语匹配，大小写不敏感；to_ascii_lowercase 仅
+    // ASCII，无多字节 panic 面
+    body.to_ascii_lowercase().contains("access_rejected")
+}
+
 /// 上游瞬态重试类业务码识别（issue #212/#151）：4054「模型请求失败，请稍后
 /// 重试」为模型侧瞬态过载（语义等同 5xx），既不该按 400 → Fatal 透传终止，
 /// 也不该按未知 4xx → Client 误冷却 10 分钟。数字边界匹配复用
@@ -72,23 +86,11 @@ pub fn is_retry_later_error(body: &str) -> bool {
         || (body.contains("模型请求失败") && body.contains("请稍后重试"))
 }
 
-/// Trae 403 access_rejected [U002]（issue #277 讨论，docker_main 1.7.7 用户报告）：
-/// HTTP 403 + JSON `{"code":4011,"message":"access_rejected [U002]"}`——上游
-/// 端点/通道策略级拒绝，与账号质量无关（同批账号直连 create_agent_task 正常，
-/// 积分/签到均健康）。与账号级风控（11140，换号有意义）相反：换号无意义——
-/// 整池逐号轮烧只会把全部账号打进熔断。正确处置 = Fatal 快速失败 + 不冷却
-///（classify_trae_error 侧同判 ErrKind::None）。短语按上游 message 原文匹配，
-/// 大小写不敏感。**仅限 Trae 池路径调用**（与 2026-12-24 C 审查修复同纪律：
-/// 池专属短语不进共享判定路径——本函数不做进 retry_plan，由 routes.rs 两处
-/// Trae 调用点在 retry_plan 之前前置判别）
-pub fn is_access_rejected_error(body: &str) -> bool {
-    body.to_ascii_lowercase().contains("access_rejected")
-}
-
 /// `"code": <code>` 宽松匹配：容忍键/冒号/值之间的序列化空白差异
 /// （Go encoding/json 紧凑无空格，但报文可能经中间层重序列化）；
-/// 值须带数字边界（`111280`/`111289` 不误撞），键名引号边界天然排除
-/// `some_code` 等字段名
+/// 数字值须带数字边界（`111280`/`111289` 不误撞），键名引号边界天然排除
+/// `some_code` 等字段名；字符串值形态（`"code":"11128"`，含冒号后带空格的
+/// 重序列化形态）以闭引号边界精确匹配（审查修复：此前仅无空格紧凑形态命中）
 pub(crate) fn contains_code_value(body: &str, code: &str) -> bool {
     const KEY: &str = "\"code\"";
     let mut rest = body;
@@ -99,6 +101,14 @@ pub(crate) fn contains_code_value(body: &str, code: &str) -> bool {
             if let Some(tail) = after_colon.strip_prefix(code) {
                 if !tail.starts_with(|c: char| c.is_ascii_digit()) {
                     return true;
+                }
+            }
+            // 字符串值形态："code": "<code>"——闭引号即数字边界（"111281" 不误撞）
+            if let Some(after_quote) = after_colon.strip_prefix('"') {
+                if let Some(tail) = after_quote.strip_prefix(code) {
+                    if tail.starts_with('"') {
+                        return true;
+                    }
                 }
             }
         }
@@ -165,6 +175,12 @@ pub fn retry_plan(status: u16, body: &str, attempt: u32, retry_after: Option<u64
         // 502：同 Key 重试 1 次（错误三态 RETRY_SAME）；传输层连接重置
         // （issue #212：os error 10054）与账号无关，同号退避重试 2 次
         // （重试即新建连接，绕开池内 stale 连接），耗尽后换号兜底
+        // 11140 事故批审查修复 F1：账号出站代理失败不走同号重试——重试的
+        // 还是同一个坏代理（连接 reset 形态更会白打 RetrySame×2），直接换号
+        //（分类侧已判 ErrKind::None 不罚号，此处只管尽快转移）
+        502 if body.contains(super::wb_upstream::EGRESS_PROXY_FAIL_TAG) => {
+            RetryAction::SwitchKey
+        }
         502 => {
             if is_transport_reset_error(body) {
                 if attempt >= 2 {
@@ -209,6 +225,29 @@ mod tests {
         assert_eq!(
             retry_plan(500, "thinking.signature", 0, None),
             RetryAction::SwitchKey
+        );
+    }
+
+    /// 11140 事故批审查修复 F1：出站代理失败 502 直接换号——同号重试的
+    /// 还是同一个坏代理，且 connection reset 形态会命中
+    /// is_transport_reset_error 白打 RetrySame×2；无标记的正常传输错误
+    /// 保留既有 RetrySame→SwitchKey 语义
+    #[test]
+    fn egress_proxy_fail_switches_key_immediately() {
+        let tag = crate::api_server::wb_upstream::EGRESS_PROXY_FAIL_TAG;
+        let refused = format!("{tag}（http://127.0.0.1:7890）: connection refused");
+        let reset = format!("{tag}（http://127.0.0.1:7890）: connection reset by peer");
+        for body in [&refused, &reset] {
+            assert_eq!(retry_plan(502, body, 0, None), RetryAction::SwitchKey);
+        }
+        // 无标记：普通 502 首次同号重试、连接 reset 同号重试 2 次（既有行为）
+        assert_eq!(
+            retry_plan(502, "传输错误: connection refused", 0, None),
+            RetryAction::RetrySame { delay_ms: 500 }
+        );
+        assert_eq!(
+            retry_plan(502, "远程主机强迫关闭", 0, None),
+            RetryAction::RetrySame { delay_ms: 300 }
         );
     }
 
@@ -367,9 +406,15 @@ mod tests {
         assert!(is_illegal_channel_error(r#"{"error":{"code": 11128 }}"#));
         assert!(is_illegal_channel_error(r#"{"error" : {"code"
 : 11128}}"#));
+        // 字符串值形态（含冒号后带空格的重序列化形态）均命中（审查修复）
+        assert!(is_illegal_channel_error(r#"{"code":"11128"}"#));
+        assert!(is_illegal_channel_error(r#"{"code": "11128" }"#));
         // 数字边界：更长数字不误撞
         assert!(!is_illegal_channel_error(r#"{"code":111280}"#));
         assert!(!is_illegal_channel_error(r#"{"code":111289}"#));
+        // 字符串值数字边界：更长字符串数字/非闭合形态不误撞
+        assert!(!is_illegal_channel_error(r#"{"code":"111280"}"#));
+        assert!(!is_illegal_channel_error(r#"{"code":"111281"}"#));
         // 键名引号边界：some_code 等字段不误撞
         assert!(!is_illegal_channel_error(r#"{"some_code":11128}"#));
         // 关键词兜底仍有效

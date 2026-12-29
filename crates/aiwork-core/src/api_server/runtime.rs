@@ -553,9 +553,6 @@ pub fn build_shared(state: &AppState) -> Arc<ApiSharedState> {
         // buddy-ai 模型级冷却独立实例（§4.2：Intl 池冷却表独立，CN 侧模型故障
         // 不得冷却 Intl 池同型号，反之亦然）
         buddy_ai_model_cooldowns: Mutex::new(std::collections::HashMap::new()),
-        // 账号×模型维度冷却（issue #206）：(uid, model) → 冷却截止 Unix 秒
-        wb_account_model_cooldowns: Mutex::new(std::collections::HashMap::new()),
-        buddy_ai_account_model_cooldowns: Mutex::new(std::collections::HashMap::new()),
         // WB/BuddyAi 伪流式与换号重试预算（issue #213，api_pool.json，serde default 兼容旧文件）
         wb_pseudo_stream: std::sync::atomic::AtomicBool::new(pool_file.wb_pseudo_stream),
         buddy_ai_pseudo_stream: std::sync::atomic::AtomicBool::new(pool_file.buddy_ai_pseudo_stream),
@@ -1198,6 +1195,9 @@ struct WbAcctLite {
     /// 池装配时换算 unix 秒供池判断 reserve 过滤新鲜度；老数据缺省 None
     #[serde(default)]
     credits_fetched_at: Option<String>,
+    /// 账号级独立出口代理（11140 事故批）：随装配入池，与 tasks::wb_checkin 同源字段
+    #[serde(default)]
+    proxy_url: Option<String>,
 }
 
 /// 宽容字符串字段提取（对齐 fs_utils::dig 语义的本地 helper）
@@ -1235,6 +1235,8 @@ pub fn wb_upstream_accounts(state: &AppState) -> Vec<WbSyncAccount> {
             domain: domain.clone(),
             enterprise_id: eid,
             global_region: domain.contains(".workbuddy.ai"),
+            // 11140 事故批 P0：账号出站代理随装配入池（对话/生图/刷新全链路同出口）
+            proxy_url: a.proxy_url.clone().filter(|s| !s.trim().is_empty()),
             credits: a.credits_balance,
             credits_expire_at: a.credits_expire_at,
             // 走 fs_utils::parse_ts_loose：WB 侧 fetched_at 为 now_ts() 空格分隔裸串
@@ -1368,6 +1370,7 @@ mod tests {
             domain: String::new(),
             enterprise_id: String::new(),
             global_region: false,
+            proxy_url: None,
             credits: None,
             credits_expire_at: None,
             credits_fetched_at: None,

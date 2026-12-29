@@ -198,13 +198,6 @@ pub struct ApiSharedState {
     /// buddy-ai（国际版）模型级冷却独立实例（§4.2：Intl 池冷却表独立——同名模型
     /// 跨区不混轮，CN 侧模型故障不得冷却 Intl 池同型号，反之亦然）
     pub buddy_ai_model_cooldowns: Mutex<std::collections::HashMap<String, (i64, u32)>>,
-    /// 账号×模型维度冷却（issue #206）：(uid, model) → 冷却截止 Unix 秒。
-    /// 上游 429（SoftRate）实为模型维度限流——只记该账号对该模型的冷却，
-    /// 不再钉账号级 until，避免一个模型被限 → 全池进冷却 → 其他模型 503。
-    /// 严禁把 SoftRate 写入整池 model_cooldowns（会回归 issue #159）
-    pub wb_account_model_cooldowns: Mutex<std::collections::HashMap<(String, String), i64>>,
-    /// buddy-ai 档账号×模型冷却独立实例（§4.2 同名模型跨区不混轮）
-    pub buddy_ai_account_model_cooldowns: Mutex<std::collections::HashMap<(String, String), i64>>,
     pub default_model: String,
     /// 数据目录（读取/持久化 api_models.json 的 function 自学习覆盖）
     pub data_dir: std::path::PathBuf,
@@ -300,8 +293,6 @@ pub(crate) fn test_shared_state(data_dir: std::path::PathBuf) -> ApiSharedState 
         custom_lb_counters: Mutex::new(std::collections::HashMap::new()),
         model_cooldowns: Mutex::new(std::collections::HashMap::new()),
         buddy_ai_model_cooldowns: Mutex::new(std::collections::HashMap::new()),
-        wb_account_model_cooldowns: Mutex::new(std::collections::HashMap::new()),
-        buddy_ai_account_model_cooldowns: Mutex::new(std::collections::HashMap::new()),
         default_model: String::new(),
         data_dir: data_dir.clone(),
         total_requests: AtomicU64::new(0),
@@ -936,7 +927,10 @@ pub fn is_agent_v3_request_level_error(body: &str) -> bool {
         }
         false
     };
-    (lower.contains("crypto") && lower.contains("decrypt"))
+    // 审查修复（mac 三路同源）：收紧为 "decrypt failed" 短语——crypto/decrypt
+    // 双子串判定会被错误正文任意语境同含两词的形态误判请求级免冷却（坏账号
+    // 持续调度）；"crypto decrypt failed" 实测形态仍命中
+    lower.contains("decrypt failed")
         || lower.contains("base64 decode failed")
         || lower.contains("no user input prompt template")
         || lower.contains("unsupported agent")
@@ -950,6 +944,13 @@ pub fn is_agent_v3_request_level_error(body: &str) -> bool {
 /// 级错误命中短语会被误判 ErrKind::None 不冷却、坏账号持续调度。Trae
 /// cloud_agent 通道错误分类走 `classify_trae_error`（显式前置 agent-v3 检查）
 pub fn classify_error(status: u16, body: &str) -> ErrKind {
+    // 账号出站代理失败（11140 事故批 P1）：出口传输问题非账号质量问题——
+    // ErrKind::None = 换号不冷却不计失败（BlockedError 语义，对齐
+    // workbuddy2api-panel「代理不通不罚号」）；标记由 wb_upstream 生成，
+    // 仅账号配置了 proxy_url 时出现
+    if body.contains(wb_upstream::EGRESS_PROXY_FAIL_TAG) {
+        return ErrKind::None;
+    }
     // 4001：模型问题非账号问题，不冷却账号
     if is_model_config_mismatch(body) {
         return ErrKind::None;
@@ -1284,6 +1285,16 @@ pub fn streaming_agent() -> ureq::Agent {
         .build()
 }
 
+/// 探针专用短超时 Agent（审查修复，docker L 同源）：复用 streaming_agent 时
+/// 300s 空闲读无总超时，key 候选瀑布最坏可悬挂 ~96 分钟占线程——探针语义下
+/// key 错误本就秒回 400，45s 总超时 + 10s 连接足够；总超时兜底保证候选瀑布有界
+pub fn probe_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(45))
+        .timeout_connect(std::time::Duration::from_secs(10))
+        .build()
+}
+
 /// 流式转发专用阻塞线程池（网关性能批次 D-1，线程隔离）：
 /// 每条流（含 F-76 对冲请求）独占一个阻塞线程直至流结束（读空闲上限 300s）。
 /// 若与鉴权中间件 / 短 IO 共用主 runtime 的 spawn_blocking 池（默认上限 512），
@@ -1392,8 +1403,6 @@ mod inflight_tests {
             buddy_ai_sticky_enabled: std::sync::atomic::AtomicBool::new(false),
             buddy_ai_pool_sticky_ttl_secs: AtomicU64::new(300),
             buddy_ai_model_cooldowns: Mutex::new(std::collections::HashMap::new()),
-            wb_account_model_cooldowns: Mutex::new(std::collections::HashMap::new()),
-            buddy_ai_account_model_cooldowns: Mutex::new(std::collections::HashMap::new()),
             fallback_log_at: Mutex::new(std::collections::HashMap::new()),
             wb_mark_needs_relogin: None,
             buddy_ai_probe_ts_ms: std::sync::atomic::AtomicI64::new(-1),
@@ -1476,6 +1485,22 @@ mod classify_tests {
         assert_eq!(
             classify_error(400, "该模型仅限付费账号使用"),
             ErrKind::PaidRestricted
+        );
+    }
+
+    /// 11140 事故批 P1：账号出站代理失败标记 → ErrKind::None（换号不罚号，
+    /// BlockedError 语义）——即使 502 形态也不得落入 Server 熔断计数；
+    /// 无标记的正常传输错误仍按状态码兜底
+    #[test]
+    fn t02b_egress_proxy_fail_tag_classifies_none() {
+        let msg = format!(
+            "{}（http://127.0.0.1:7890）: connection refused",
+            wb_upstream::EGRESS_PROXY_FAIL_TAG
+        );
+        assert_eq!(classify_error(502, &msg), ErrKind::None);
+        assert_eq!(
+            classify_error(502, "传输错误: connection refused"),
+            ErrKind::Server
         );
     }
 

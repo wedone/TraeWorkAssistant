@@ -672,7 +672,7 @@ export default function ApiKeysManager({
                 onChange={(e) => setNewBindStrict(e.target.checked)}
               />
               <span className={newBindPool === '' ? 'text-slate-400 dark:text-zinc-600' : 'text-slate-600 dark:text-zinc-300'}>
-                只调度所选池（默认优先走所选池）
+                勾选后仅调度所选池（不跨池回退）；不勾选优先走所选池（异常可回退）
               </span>
             </label>
           </div>

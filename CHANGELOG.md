@@ -6,6 +6,28 @@
 
 ---
 
+## [1.7.9] · 2026-12-30 · 语义移植 main 208d0f59 => de5082ec（账号×模型 429 冷却持久化 + Qoder 排队租约协议 + CodeArts 护栏拒答请求级终局 + 出站代理全链路 + Trae U002 准入头）
+
+> 跳过桌面/OS 专属项：WB CN x-device-token 设备令牌（依赖 Windows turing_sdk.node / TuringShieldSDK.dll 子进程）与客户端动态指纹/UA 解析、WorkBuddy 5.13.2 切换器进程改名适配、Qoder CN 版本化目录启动、桌面慢启动确认窗口与登录态保存告警、桌面壳接线。
+
+### 新功能
+- **账号×模型 429 冷却持久化（PR #309）**：新增 `account_model_cooldowns` 表（schema/docs），启动与热重载恢复、过期回收、清库同步；`ApiPool` 池内统一账号×模型冷却（note/clear/restore/purge）、按模型取号与池健康归因；Trae 429(SoftRate)/1005(PlanLimit) 改记账号×模型维度、不再连坐整号；Buddy/BuddyAI 429 接入池内持久化冷却并移除路由级内存表；流式/聚合耗尽按模型冷却返回 429+剩余秒；`/status` 暴露 `account_model_cooldowns`；PlanLimit 冷却封顶对齐账号级 min(12h, 次日 04:00)，成功清冷却快速路径跳过无谓删库。
+- **前端账号×模型冷却展示**：`types.ts` 增加 `AccountModelCooldown` / `PoolStatus.account_model_cooldowns`；`PoolStatusBadge`/`CooldownBadge` 支持模型级冷却主展示（模型名 + 剩余时间 + 多模型 +N）；`PoolHealthBadges` 抽出 `healthBadgePlan` 纯函数（账号级优先、模型级限流展示与 hover 明细、有模型限流时不显示就绪）；新增 `poolHealthBadges.test.ts` 覆盖展示优先级与时间格式。
+- **Qoder 10605 排队租约协议**：ask/queue/status 轮询 + ask/finish 释放、排队定性自动采集、出站身份句守卫；补充 `probe_queue_status` / `parse_queue_status`、`wait_queue_lease` / `release_queue_lease_logged` 等。
+- **WB/BuddyAI 账号级出站代理全链路**：`proxy_url` 随池装配贯通对话/生图/凭证刷新（CN+国际），配置无效不静默回退直连；出站代理失败归 `ErrKind::None` 换号不罚号，502 代理失败跳过同号重试直接 SwitchKey；前端国际池账号编辑弹窗补出站代理配置入口。
+
+### 修复与加强
+- **CodeArts 护栏拒答请求级 400（#317）**：ModelArts.81011 族护栏拒答归请求级 400（`ErrKind::None`），不熔断账号/模型，拒答原文透传客户端。
+- **CodeArts 凭证续期自愈与可观测（#316、#311）**：续期落库失败自愈 + `needs_relogin` 徽标自动清除；`mark_needs_relogin` 前缀归一去重 + 状态跃迁告警（24h 防重）；刷新任务跳过已标死号；STS 1805/1806/1807 错误码翻译为处置提示。
+- **WB 聚合/伪流式 429 模型冷却兜底**：非流式出口 429 + Retry-After、伪流式错误帧 `code=model_cooldown`。
+- **custom 组熔断抖动与 Retry-After 记账**：冷却窗叠加 0~15s 随机抖动；429 尊重上游 Retry-After（clamp 1~600s）；503 诊断逐条目展开组内熔断上游 + 剩余秒；前端账号级冷却徽标秒级倒计时后缀。
+- **粘性让位空闲候选过滤**：`pick_sticky_yield_for_model` 的 idle 候选改为 `selectable_for_model` 同口径过滤，冷却表锁作用域提前释放。
+- **Trae U002 准入头与工具名册补足（#314）**：`available_tool_list` 占位槽补足至 16；`agent_request_builder` 补 X-Helios/X-Medusa 准入头（探针同口径复用）；`uuid_like_id` 加原子序数防同 tick 重复；trace_id 切片防御加固。
+- **审查修复批**：429 终局前跨池移交与 Json 出口 429 兜底；冷却清理闭环（清内存先于清库灭复活窗口）；`contains_code_value` 字符串形态、漂移探针归一化；前端防双 toast 与徽标过期过滤。
+
+### 验证
+- 本机 N5105 限制本地 cargo 构建/测试，验证交 GitHub CI：`.github/workflows/docker-image.yml` 跑 `cargo test --workspace` + `npm ci && npm run build`，成功后在 main 分支的 `baremetal-release.yml` 打包发布裸机包。
+
 ## [1.7.8] · 2026-12-24 · 语义移植 main 96a8ffc5 => 208d0f59（Trae cloud_agent 通道 + 只调度所选池 + WB 401 治理 + BuddyAI 签到改名）
 
 > 跳过桌面/OS 专属项：NSIS 安装模板、switcher/profile 指纹表、Trae 客户端 harness.dll 扫描自动提取 BASE_KEY 与零积分探针（docker 版仅保留手动录入 + 环境变量来源）、桌面壳接线。

@@ -222,6 +222,14 @@ fn auto_slot_cached(data_dir: &std::path::Path) -> Option<String> {
     (!v.is_empty()).then_some(v)
 }
 
+/// 证伪清槽配套（审查修复，docker ⑨ 同源）：启动提取槽候选被探针证伪（key 无效）
+/// 后调用，立即复位进程内槽读取缓存——否则坏 key 在缓存 TTL 内仍会被解析链
+/// 优先尝试；落盘槽移除由调用方（env.rs 证伪分支）kv_update 原子完成
+pub fn invalidate_auto_slot_cache() {
+    let cache = AUTO_SLOT_CACHE.get_or_init(|| Mutex::new(None));
+    *cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 /// 仅供测试：清空落盘槽读取缓存（不同 data_dir 的临时库串测隔离；
 /// 单槽缓存跨测试目录会串值，与 breaker_test_lock 同理测试须串行持锁）
 #[cfg(test)]
@@ -808,14 +816,26 @@ pub fn probe_key(
             })
             .to_string(),
         },
-        "available_tool_list": [],
+        // issue #314：空名册触发 U002 前置拒绝，探针补占位槽以命中 8000001 判定形态
+        "available_tool_list": super::payload::padded_tool_slots(),
         "mcp_tool_list": [],
         "mcp_tool_name": {},
     });
     let plaintext = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
     let enc = encrypt_body(key, &plaintext)?;
     let url = format!("{}{}", super::AGENT_HOST, EP_AGENT_TASK);
-    let (probe_status, probe_result): (u16, Result<String, String>) = match super::streaming_agent()
+    // 准入头（issue #314）：与 routes.rs agent_request_builder 同派生口径，缺任一
+    // 头即 403 4011 U002——探针会在加密判定前被 U002 前置拒绝，key 校验误判。
+    // 探针历史上不带 x-custom-trace-id / x-flow-traceparent，保持不动
+    let request_id = format!("req_{}", uuid::Uuid::new_v4().simple());
+    // 与主链路 make_upstream_request 同形态（00-<32hex>-<32hex>-01），并显式带
+    // x-tt-trace-id，保证 x-helios 派生口径与关联头一致（审查修复）
+    let trace_id = format!(
+        "00-{}-{}-01",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let (probe_status, probe_result): (u16, Result<String, String>) = match super::probe_agent()
         .post(&url)
         .set("content-type", "application/json")
         .set("accept", "text/event-stream")
@@ -825,7 +845,10 @@ pub fn probe_key(
         .set("x-device-id", device_id)
         .set("x-machine-id", machine_id)
         .set("x-device-type", "windows")
-        .set("x-request-id", &format!("req_{}", uuid::Uuid::new_v4().simple()))
+        .set("x-tt-trace-id", &trace_id)
+        .set("x-request-id", &request_id)
+        .set("x-helios", &super::routes::helios_header_value(&trace_id))
+        .set("x-medusa", &super::routes::medusa_header_value(&request_id))
         .set("x-request-pin", &enc.pin)
         .set("x-requested-at", &enc.requested_at)
         .set("x-requested-at-ms", &enc.requested_at_ms)
@@ -861,15 +884,19 @@ pub fn probe_key(
     {
         return Err("key 无效（上游加密层拒绝，非 8000001 形态）".to_string());
     }
-    if body_text.contains("8000001") {
+    // 审查修复（docker L 同源）：裸 contains("8000001") 子串判定可被响应中无关
+    // 数字串（如 …18000001…）误命中——改数字边界判定（contains_code_value）；
+    // 字符串值形态（"code":"8000001"，含冒号后带空格）已并入 contains_code_value
+    //（上游序列化形态不定，审查修复：原先仅无空格紧凑形态命中）
+    if super::retry::contains_code_value(&body_text, "8000001") {
         return Ok(());
     }
     // 需求（2026-12-24）：探针返回非预期形态 = 响应未正确处理，详细信息落
     // app.log（统一净化已脱敏 key 素材）；预期判定形态（key 无效/8000001）不落
     crate::fs_utils::log_upstream_response_detail("trae_probe", probe_status, &body_text);
-    // 审查修复（I）：预览截 120 字符并剔除控制字符——上游异常响应可能含
-    // \r/\x00 等，直接拼进错误会污染日志行结构与可读性
-    let preview: String = body_text
+    // 审查修复（I + docker sec）：preview 先过净化管道（JWT/长 hex/token 掩码）
+    // 再截 120 字符并剔除控制字符——上游异常响应可能含敏感串，直达 UI/错误文案
+    let preview: String = crate::fs_utils::sanitize_upstream_body_for_log(&body_text)
         .chars()
         .filter(|c| !c.is_control())
         .take(120)
@@ -993,6 +1020,9 @@ mod tests {
     /// 写入/读取/清除闭环；明文与加密两种形态互不覆盖遗留
     #[test]
     fn transport_decision_cache_roundtrip() {
+        // 审查复核（docker B16）：TRANSPORT_DECISION 为进程级全局态，与解析链类
+        // 测试并行跑会互相清掉对方的决策缓存——持串行锁独占（同 breaker_test_lock）
+        let _serial = resolve_test_lock();
         // 未探路 = None
         set_transport_decision(None);
         assert!(transport_decision_cached().is_none());
@@ -1120,6 +1150,15 @@ mod tests {
     fn key_masked_short_form() {
         // "…" 为多字节字符：按字符数计 8+1+4=13
         assert_eq!(key_masked(DEFAULT_BASE_KEY_HEX).chars().count(), 13);
+    }
+
+    /// docker L3 回归：多字节输入不 panic（原字节切片会落在多字节字符中间）
+    #[test]
+    fn key_masked_multibyte_no_panic() {
+        let s = "这是一段很长的中文密钥串用于掩码展示测试场景";
+        let out = key_masked(s);
+        assert!(out.contains('…'), "{out}");
+        assert!(out.chars().count() <= 13, "{out}");
     }
 
     /// conversation_id：同账号同文本稳定（prompt cache 复用前提）、换号/换文本即换、

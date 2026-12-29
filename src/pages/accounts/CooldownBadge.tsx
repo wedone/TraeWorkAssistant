@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Snowflake } from 'lucide-react';
 import { Badge } from '../../components/ui';
+import { fmtModelName } from '../../components/api/PoolHealthBadges';
 
 const COOLDOWN_LABELS: Record<string, string> = {
   PlanLimit: '套餐限额',
@@ -33,8 +34,24 @@ const AUTH_REJECTED_GUIDE =
  * 静态渲染会停在「1m」误导用户；<1h 用秒级精度（Xm Ys / Xs），≥1h 沿用
  * Xh Ym 粗粒度。到期后随 usePoolStatus 3s 轮询自动消失。
  */
-export function CooldownBadge({ type, until }: { type: string; until: number | null }) {
-  const label = COOLDOWN_LABELS[type] ?? type;
+export function CooldownBadge({
+  type,
+  until,
+  model,
+  extra,
+  title,
+}: {
+  type: string;
+  until: number | null;
+  /** 模型级冷却（账号×模型表）：给出模型名时以模型名为主文案，分类降级到 title */
+  model?: string;
+  /** 同账号还有多少条模型级冷却（+N） */
+  extra?: string;
+  /** 覆盖默认 title（模型级冷却需要列出全部受限模型） */
+  title?: string;
+}) {
+  const label = model ? fmtModelName(model) : (COOLDOWN_LABELS[type] ?? type);
+  // SessionDead=JWT 吊销（永久）；AuthRejected=服务端拒绝认证（issue #128，永久，需重走 OAuth）
   const isPermanent = type === 'SessionDead' || type === 'AuthRejected';
   // 动态倒计时（issue #178）：冷却中每秒跳字
   const [, setTick] = useState(0);
@@ -52,14 +69,18 @@ export function CooldownBadge({ type, until }: { type: string; until: number | n
     const s = secs % 60;
     remaining = h > 0 ? `${h}h${m}m` : m > 0 ? `${m}m${String(s).padStart(2, '0')}s` : `${s}s`;
   }
-  const title = type === 'SessionDead'
-    ? SESSION_DEAD_GUIDE
-    : type === 'AuthRejected'
-      ? AUTH_REJECTED_GUIDE
-      : undefined;
+  const guide =
+    type === 'SessionDead' ? SESSION_DEAD_GUIDE : type === 'AuthRejected' ? AUTH_REJECTED_GUIDE : undefined;
+  // 模型级冷却的默认 title：明确「只挡这一个模型」，避免用户误以为整号被限
+  const tip =
+    title ??
+    guide ??
+    (model ? `模型级冷却（只挡该模型 ${model}）：${COOLDOWN_LABELS[type] ?? type}` : undefined);
   return (
-    <Badge tone={isPermanent ? 'red' : 'amber'} title={title}>
-      <Snowflake size={12} /> {label}{remaining && ` ${remaining}`}
+    <Badge tone={isPermanent ? 'red' : 'amber'} title={tip}>
+      <Snowflake size={12} /> {label}
+      {remaining && ` ${remaining}`}
+      {extra && <span className="ml-1 opacity-70">{extra}</span>}
     </Badge>
   );
 }

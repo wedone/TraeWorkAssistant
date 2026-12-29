@@ -372,6 +372,10 @@ let lastLogsErrToastAt = 0;
 let lastGroupsErrToastAt = 0;
 let lastCreditsDailyErrToastAt = 0;
 
+/** F3 守卫拒绝保存的固定文案（调用方据此跳过重复 toast，防双弹——审查修复） */
+export const SETTINGS_SAVE_REJECTED_MSG =
+  '设置读取失败，为避免用默认值覆盖真实配置已拒绝保存；请重启应用恢复后重试';
+
 export const useAppStore = create<AppState>((set, get) => ({
   ready: false,
   authed: false,
@@ -993,9 +997,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     // 守卫（审查 F5.1）：服务端配置从未成功加载时禁止保存——当前内存里的
     // settings 可能是默认值兜底，整表写回会把服务端真实配置静默覆盖
     if (!get().settingsLoaded) {
-      const err = new ApiError(0, '设置尚未从服务端加载成功，禁止保存（刷新页面恢复后重试）');
-      get().pushToast('error', err.message);
-      throw err;
+      get().pushToast('error', SETTINGS_SAVE_REJECTED_MSG);
+      // 以字符串抛出：调用方 String(err) 展示无 "Error: " 前缀
+      throw SETTINGS_SAVE_REJECTED_MSG;
     }
     const current = get().settings ?? defaultSettings();
     const next = { ...current, ...patch } as Settings;

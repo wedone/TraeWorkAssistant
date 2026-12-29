@@ -700,6 +700,18 @@ export interface PoolStatus {
   inflight?: number;
   /** refresh_token 是否已判定失效（F-78 批次 3：展示「Token 失效」徽标，需重新 OAuth 登录） */
   refresh_invalid?: boolean;
+  /** 429 账号×模型冷却（未过期；旧后端未返回时为 undefined） */
+  account_model_cooldowns?: AccountModelCooldown[];
+}
+
+/** 429 账号×模型冷却（只影响该账号的该模型） */
+export interface AccountModelCooldown {
+  model: string;
+  until: number;
+  kind?: string;
+  remaining_s?: number;
+  /** 记账时刻（Unix 秒，后端恒写；仅契约完整性，前端未消费） */
+  set_at?: number;
 }
 
 /** WB 池逐账号诊断（issue #278 P0-2）：wb_pool_diagnose 命令返回项。
@@ -992,6 +1004,8 @@ export interface BuddyAiAccountView {
   relogin_reason: string;
   /** 启停（P3）：true = 已停用——不参与签到花名册与网关取号 */
   disabled: boolean;
+  /** 账号级独立出口代理 URL（11140 风控批；null/空 = 直连，老后端缺省 undefined） */
+  proxy_url?: string | null;
   /** 积分包明细（P9：get-user-resource Accounts[] 分包解析；null = 未取数） */
   credits_packages: Array<{
     name: string;

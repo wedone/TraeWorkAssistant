@@ -270,10 +270,15 @@ fn fetch_account_usage(
         }
     }
     // v2 段：按本地日逐日查询（跨天会话上游按天返回当天消耗），无需分块；
-    // v2 截断并入 truncated（A1 审查修复，对齐 legacy 段口径）
+    // 截断观测已在 fetch_v2_chunk 内逐日落 app_log（docker A1）
     if let Some((s, e)) = v2_win {
-        if fetch_v2_chunk(&agent, jwt, s, e, &mut agg, &mut sessions)? {
-            truncated = true;
+        let truncated = fetch_v2_chunk(&agent, jwt, s, e, &mut agg, &mut sessions)?;
+        // 审查修复：截断标志接线（此前返回值被语句消费丢弃）——整段级汇总留痕，
+        // 逐日明细已在 fetch_v2_chunk 内落 app_log
+        if truncated {
+            crate::fs_utils::app_log_default(
+                "[usage_history] v2 段存在截断，尾部数据可能丢失（详见上方逐日记录）",
+            );
         }
     }
     Ok((agg, sessions, truncated))
@@ -463,6 +468,8 @@ fn account_v2_item(
 /// 单模型 primary item 直接用 models[0] 命名；多模型逐 item 调 detail 拆分，
 /// detail 失败回退「多个模型」占位（credits 仍完整，只是模型维度粗化）。
 /// cursor 分页：has_more=false 或本页不满 page_size 终止，MAX_PAGES 哨兵防死循环。
+/// 返回是否发生截断（MAX_PAGES 耗尽 / cursor 缺失但有下一页）——截断时尾部数据
+/// 丢失但结果仍会报「成功」，落 app_log 留痕可观测（docker A1 审查修复）。
 /// 重复去重（G）：按日维护已见 primary_aggregation_id 集合，跨页重复行丢弃并计数留观测。
 /// 返回 Ok(true) = 发生截断（MAX_PAGES 耗尽或 cursor 链断，尾部数据丢弃）——四审修复
 /// （2026-12-24）：此前两截断路径静默，结果仍报「完整」；现对齐 legacy 段口径并入
@@ -477,6 +484,8 @@ fn fetch_v2_chunk(
 ) -> Result<bool, String> {
     // M3 审查修复：明细拆分请求预算（跨整段拉取窗口共享），见 MAX_V2_DETAIL_REQUESTS
     let mut detail_budget: usize = MAX_V2_DETAIL_REQUESTS;
+    // docker A1 审查修复：v2 段截断不再静默——MAX_PAGES 耗尽 / cursor 缺失两条
+    // break 路径置位并逐日落 app_log（此前尾部丢失仍报「完整」，与 legacy 口径不一致）
     let mut truncated = false;
     for date in each_local_date(start_ts, end_ts) {
         let Some(day_mid) = local_midnight_ts(&date) else {
@@ -499,6 +508,13 @@ fn fetch_v2_chunk(
                 body["cursor"] = json!(c);
             }
             let resp = web_usage_post(agent, jwt, V2_PRIMARY_URL, body)?;
+            // docker A4 审查修复：items 键缺失（上游结构漂移）观测——此前静默按
+            // 0 条计入并终止分页，结构漂移不可感
+            if resp.get("items").is_none() {
+                crate::fs_utils::app_log_default_once(&format!(
+                    "[usage_history] v2 响应缺 items 键（疑似上游结构漂移，当日按 0 条处理）: date={date}"
+                ));
+            }
             let items = resp
                 .get("items")
                 .and_then(Value::as_array)
@@ -584,25 +600,35 @@ fn fetch_v2_chunk(
             // 终止条件（对齐 G9 纪律）：has_more 缺失（上游字段变化）不当作 false 哨兵
             // 提前截断——按满页判断：不满页=服务端尾页终止；满页且 next_cursor 存在才
             // 发起下一页（cursor 缺失如实截断）；MAX_PAGES 哨兵防死循环。
-            // A1 审查修复（2026-12-24）：两条截断路径置位 truncated 并留痕，不再静默
+            // 两条截断路径不再静默（docker A1）：置位 truncated + app_log 留痕——
+            // 尾部丢失但结果仍报「成功」，与 legacy 路径 truncated 上报口径对齐
             let full_page = (items.len() as u32) >= PAGE_SIZE;
+            // 审查复核（2026-12-25）：cursor 先于 MAX_PAGES 判定提取——自然尾页
+            // 恰逢上限时（满页但无下一页）不得误报「截断」，误导排查
+            let next_cursor = resp
+                .get("next_cursor")
+                .and_then(Value::as_str)
+                .filter(|c| !c.is_empty())
+                .map(|c| c.to_string());
             if !full_page {
                 break;
             }
             if page >= MAX_PAGES {
-                truncated = true;
-                crate::fs_utils::app_log_default(&format!(
-                    "[usage_history] v2 段达单日分页上限（MAX_PAGES={MAX_PAGES}），date={date} 尾部数据可能丢失"
-                ));
+                if next_cursor.is_some() {
+                    truncated = true;
+                    crate::fs_utils::app_log_default(&format!(
+                        "[usage_history] v2 段达到 MAX_PAGES 上限截断，当日 {date} 尾部数据可能丢失"
+                    ));
+                }
                 break;
             }
             // cursor 缺失但有下一页：无法继续（如实截断，不伪造终止）
-            cursor = match resp.get("next_cursor").and_then(Value::as_str) {
-                Some(c) if !c.is_empty() => Some(c.to_string()),
-                _ => {
+            cursor = match next_cursor {
+                Some(c) => Some(c),
+                None => {
                     truncated = true;
                     crate::fs_utils::app_log_default(&format!(
-                        "[usage_history] v2 段满页但 next_cursor 缺失，date={date} 尾部数据可能丢失"
+                        "[usage_history] v2 段满页但 next_cursor 缺失，当日 {date} 尾部数据可能丢失"
                     ));
                     break;
                 }

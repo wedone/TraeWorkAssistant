@@ -1609,6 +1609,7 @@ mod wb_catalog_sync_tests {
             domain: "www.workbuddy.cn".into(),
             enterprise_id: String::new(),
             global_region: false,
+            proxy_url: None,
             credits: None,
             credits_expire_at: None,
             credits_fetched_at: None,
@@ -2586,6 +2587,7 @@ mod pool_merge_tests {
             domain: String::new(),
             enterprise_id: String::new(),
             global_region: false,
+            proxy_url: None,
             credits: None,
             credits_expire_at: None,
             credits_fetched_at: None,
@@ -2724,6 +2726,7 @@ mod wb_fingerprint_pairing_tests {
             credits: Some(100.0),
             credits_expire_at: None,
             credits_fetched_at: None,
+            proxy_url: None,
             needs_relogin,
             group_id: String::new(),
         }
