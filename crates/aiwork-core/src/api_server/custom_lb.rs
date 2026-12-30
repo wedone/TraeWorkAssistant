@@ -513,7 +513,8 @@ mod tests {
             let e = map.get(&id).unwrap();
             assert_eq!(e.1, 1, "长窗过期后 Server 失败从基准重新记账");
             let left = e.0.saturating_duration_since(Instant::now()).as_secs();
-            assert!(left > 28 && left <= 30, "应落基准窗 30s，实际 {left}");
+            // 基准 30s + 抖动 0~16s（issue #305 错峰），对齐 t05b/t09 的抖动口径
+            assert!(left >= 30 && left <= 46, "应落基准窗 30s+抖动≤16s，实际 {left}");
         }
         clear_circuit(&id);
     }
