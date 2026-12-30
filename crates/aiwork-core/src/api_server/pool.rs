@@ -4255,7 +4255,7 @@ mod tests {
             hard_until: 0, last_used: 1000, successes: 0, failures: 0, cb_trips: 0,
             domain: String::new(), enterprise_id: String::new(), global_region: false,
             refresh_invalid: false, sync_disabled: false,
-            refresh_invalid: false, proxy_url: None,
+            proxy_url: None,
         };
         let e_b = crate::api_server::pool::PoolEntry {
             last_used: 1000 - 3 * 3600, // 闲置 3 小时
@@ -4269,7 +4269,7 @@ mod tests {
                 hard_until: 0, last_used: 0, successes: 0, failures: 0, cb_trips: 0,
                 domain: String::new(), enterprise_id: String::new(), global_region: false,
                 refresh_invalid: false, sync_disabled: false,
-                refresh_invalid: false, proxy_url: None,
+                proxy_url: None,
             }
         };
         let now = 1000 + 60;

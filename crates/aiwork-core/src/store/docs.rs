@@ -2086,7 +2086,7 @@ pub fn buddy_ai_pool_load(s: &Store) -> Value {
     json!({ "accounts": accounts })
 }
 
-/// 可失败口径读整池（对齐 wb_pool_load_checked）：供按账号解析出站代理等
+/// 可失败口径读整池（对齐 wb_pool_load_raw）：供按账号解析出站代理等
 /// 「读失败需留证回退」的消费方区分「真空池」与「读失败」
 pub fn buddy_ai_pool_load_checked(s: &Store) -> Result<Value, String> {
     let accounts: Vec<Value> = s

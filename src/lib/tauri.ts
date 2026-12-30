@@ -976,13 +976,17 @@ export const api = {
     /** 签到结果按日查询（近 N 天，默认 30；概述趋势/签到日历共用） */
     checkinResults: (days?: number) =>
       invoke<WbCheckinRecord[]>('buddy_ai_checkin_results', { days: days ?? null }),
-    /** 编辑账号（昵称/备注/分组；P3 对齐 workbuddy_account_save） */
-    accountSave: (userId: string, patch: { name?: string; note?: string; group_id?: string }) =>
+    /** 编辑账号（昵称/备注/分组/出站代理；P3 对齐 workbuddy_account_save） */
+    accountSave: (
+      userId: string,
+      patch: { name?: string; note?: string; group_id?: string; proxy_url?: string },
+    ) =>
       invoke<void>('buddy_ai_account_save', {
         userId,
         name: patch.name ?? null,
         note: patch.note ?? null,
         groupId: patch.group_id ?? null,
+        proxyUrl: patch.proxy_url ?? null,
       }),
     /** 账号启停（停用即退出签到花名册与网关取号） */
     accountToggle: (userId: string, disabled: boolean) =>

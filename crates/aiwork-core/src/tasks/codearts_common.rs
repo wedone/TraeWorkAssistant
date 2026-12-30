@@ -102,7 +102,6 @@ pub fn mark_needs_relogin(state: &AppState, acct_id: &str, reason: &str) {
     // 保证至少推送过一次（推送失败不写冷却，下轮状态跃迁重试）。
     if changed || already_marked {
         crate::notify::notify_account_state(
-            crate::notify::global_app(),
             &state.data_dir,
             acct_id,
             "needs_relogin",
@@ -797,7 +796,6 @@ mod tests {
             codearts_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             wb_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             buddy_ai_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
-            doubao_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             group_defs_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
         }
     }

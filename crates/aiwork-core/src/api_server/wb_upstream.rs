@@ -779,7 +779,7 @@ fn account_proxy_url(data_dir: &std::path::Path, account_id: &str, intl: bool) -
             crate::store::docs::buddy_ai_pool_load(&db)
         })
     } else {
-        crate::store::docs::wb_pool_load_checked(&db).unwrap_or_else(|e| {
+        crate::store::docs::wb_pool_load_raw(&db).unwrap_or_else(|e| {
             crate::fs_utils::app_log(
                 data_dir,
                 &format!("wb 刷新链路解析账号代理读池失败（已回退直连，出口将偏离对话链路）: intl={intl} err={e}"),

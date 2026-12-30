@@ -835,7 +835,9 @@ pub fn dispatch(admin: &AdminState, name: &str, args: Value) -> Result<Value, St
             let name = opt_arg(&args, "name")?;
             let note = opt_arg(&args, "note")?;
             let group_id = opt_arg(&args, "group_id")?;
-            workbuddy::buddy_ai_account_save(state, user_id, name, note, group_id).and_then(to_json)
+            let proxy_url = opt_arg(&args, "proxy_url")?;
+            workbuddy::buddy_ai_account_save(state, user_id, name, note, group_id, proxy_url)
+                .and_then(to_json)
         }
         "buddy_ai_account_toggle" => {
             let user_id = arg(&args, "user_id")?;

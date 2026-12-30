@@ -119,7 +119,7 @@ pub fn http_agent(timeout_secs: u64) -> ureq::Agent {
 
 /// 代理 URL 日志脱敏：仅保留 scheme://host[:port]，剥离 userinfo——
 /// proxy_url 常为 http://user:pass@host 形态，原始回显会把凭证泄进日志。
-fn sanitize_proxy_url_for_log(s: &str) -> String {
+pub(crate) fn sanitize_proxy_url_for_log(s: &str) -> String {
     let trimmed = s.trim();
     let Some((scheme, rest)) = trimmed.split_once("://") else {
         return "<无 scheme>".into();
